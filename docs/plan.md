@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 22.12.2026. Status: Ideenaufnahme, noch nichts gebaut.
+Stand: 22.12.2026. Status: Machbarkeit geprüft (Etappe 1), noch nichts gebaut.
 
 ## Ziel
 
@@ -18,7 +18,8 @@ YouTube-Link einfügen (Video, Playlist oder Kanal), herunterladen und lokal tra
 ### Transkription
 
 - Standardmäßig eingeschaltet, ausschließlich mit lokalen Modellen.
-- Whisper und Parakeet V3 zur Auswahl, beide mit Sprechererkennung.
+- Whisper turbo (Standard) und Parakeet Ultra zur Auswahl, beide mit Sprechererkennung.
+- Sprecher lassen sich umbenennen und zusammenführen.
 - Ist Transkribieren an, ist Audio automatisch angehakt und ausgegraut.
 
 ### Export
@@ -52,7 +53,7 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 ### Download: yt-dlp
 
 - Ist installiert (2026.12.12) und findet eine passende JavaScript-Laufzeit (Node 22), die YouTube-Downloads brauchen.
-- Audio: Original-Opus-Spur ohne Neukodierung.
+- Audio: Original-Opus-Spur ohne Neukodierung, nicht die DRC-Variante mit angeglichener Lautstärke.
 - Video: AV1, sonst VP9, sonst H.264, mit Opus in MKV, ohne Neukodierung. Standard bis 1080p, höher wählbar.
 - Zusätzlich eine Option "Kompatibel": H.264 und AAC in MP4.
 - Playlists und Kanäle: erst die Liste laden und anzeigen, dann auswählen und starten. Bereits Geladenes wird übersprungen, ein Abbruch lässt sich fortsetzen.
@@ -70,11 +71,27 @@ WhisperKit scheidet aus: Es baut auf Core ML auf und läuft nur auf Apple-Gerät
 | Whisper large-v3-turbo | 886 MB | 4,54 % | 100 | pro Segment |
 | Whisper large-v3 | 1,67 GB | 4,13 % | 100 | pro Segment |
 
-Die Fehlerraten sind Herstellerangaben des Projekts (FLEURS). Auf einer AMD-Notebook-Grafik (Ryzen 4750U, Vulkan) misst das Projekt bei einem 35-Sekunden-Clip etwa 26-fache Echtzeit für Parakeet V3 und 3,7-fache für Whisper turbo. Für die RX 9060 XT liegen keine Messwerte vor.
+Die Fehlerraten sind Angaben des Projekts (FLEURS, kurze vorgelesene Sätze).
 
-Sprechererkennung: Nemotron 3 Diarization (109 MB), bis zu 8 Sprecher. Die Zuordnung ist mit Parakeet genauer, weil dort jedes Token einen Zeitstempel hat. Bei Whisper lässt sich nur ein ganzes Segment einem Sprecher zuordnen.
+Eigene Messung auf der RX 9060 XT mit einer deutschen Talkshow (21:42, drei Personen, viel Durcheinanderreden):
 
-Vorschlag für den Standard: Parakeet, Whisper für andere Sprachen und schwierige Aufnahmen.
+| Modell | Dauer | Zusätzlicher Grafikspeicher | Wörter | Ergebnis |
+| --- | --- | --- | --- | --- |
+| Whisper turbo | 16 s | 1,1 GB | 3.702 | am vollständigsten, am besten lesbar |
+| Parakeet Ultra | 8 s | 1,3 GB | 3.585 | gut, lässt beim Durcheinanderreden mehr weg |
+| Parakeet V3 | 5 s | 6,4 GB | 2.228 | unbrauchbar, rutscht ins Englische |
+
+- Standard ist Whisper turbo, Parakeet Ultra ist die schnelle Alternative. Parakeet V3 entfällt.
+- Der Fehler von V3 tritt auch auf der CPU und in 30-Sekunden-Stücken auf. Ob er am Modell oder an transcribe.cpp liegt, ist offen.
+- Die Texte von Whisper turbo und Parakeet Ultra weichen in 8,6 % der Wörter voneinander ab, meist wenn mehrere gleichzeitig reden.
+- Grenzen der Messung: ein Video, kein geprüftes Referenztranskript.
+
+Sprechererkennung: Nemotron 3 Diarization (109 MB), bis zu 8 Sprecher.
+
+- Dauer für dasselbe Gespräch: 2 s auf der Grafikkarte, 18 s auf der CPU.
+- Whisper liefert Zeitstempel nur pro Segment, Parakeet pro Token. Bei 96 % der übereinstimmenden Wörter kommt trotzdem derselbe Sprecher heraus.
+- Eine Person wurde auf zwei Sprecher aufgeteilt, vermutlich durch einen alten Einspieler mit anderem Klang. Deshalb braucht die App das Zusammenführen von Sprechern.
+- Einzelne eingestreute Wörter erzeugen Mini-Redebeiträge, vor allem bei Parakeet. Sehr kurze Beiträge sollten geglättet werden.
 
 ### Transkriptformat
 
@@ -88,7 +105,7 @@ url: https://youtu.be/VIDEO_ID
 published: 2026-12-01
 duration: "00:42:10"
 language: de
-model: parakeet-tdt-0.6b-v3
+model: whisper-large-v3-turbo
 speakers: 2
 ---
 
@@ -110,7 +127,10 @@ Die Antwort als eigener Absatz.
 ### Browser-Cookies
 
 - Erkennung: Die App prüft in den Cookie-Datenbanken nur, ob für youtube.com die Anmelde-Cookies existieren (`LOGIN_INFO` und eines der `SAPISID`-Cookies). Deren Werte liest sie dafür nicht.
-- Cookie-Datenbanken gibt es auf diesem Rechner für Chromium, Brave (zwei Profile), Firefox und Zen. Welche davon bei YouTube angemeldet sind, wurde nicht geprüft.
+- Getestet: Die Erkennung findet auf diesem Rechner Brave (zwei Profile) und Firefox. Chromium und Zen haben keine Anmeldung und würden nicht angezeigt.
+- Firefox: Der Download mit Anmeldung funktioniert ohne Zusatzpaket.
+- Brave: Der Download mit Anmeldung funktioniert (Hauptprofil getestet), braucht aber `python-secretstorage` und die ausdrückliche Angabe `brave+gnomekeyring:<Profilpfad>`. Unter Hyprland erkennt yt-dlp den Schlüsselbund nicht von selbst.
+- Scheitert die Entschlüsselung, lädt yt-dlp ohne Fehlercode einfach ohne Anmeldung weiter. Die App muss die Ausgabe auswerten ("Found YouTube account cookies") und den Fall deutlich melden.
 - Zen ist in yt-dlp kein eigener Eintrag, sollte aber als Firefox-Profil per Pfad funktionieren.
 - Standard im Dropdown: "Ohne Anmeldung".
 
@@ -120,16 +140,16 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 
 - transcribe.cpp ist jung (v0.6.0), die Schnittstelle kann sich ändern. Version festschreiben. Ausweichlösung: parakeet.cpp plus whisper.cpp.
 - YouTube ändert regelmäßig etwas, yt-dlp muss aktuell bleiben. Deshalb das Systempaket nutzen und nicht selbst bündeln.
-- Cookies aus Chromium und Brave können verschlüsselt im Schlüsselbund liegen. Dafür fehlt yt-dlp hier vermutlich `python-secretstorage`.
+- Die Sprechererkennung ist die größte Schwachstelle für die Qualität der Transkripte.
 - YouTube tauscht Cookies in offenen Tabs regelmäßig aus, eine erkannte Anmeldung kann also trotzdem abgelaufen sein.
 
 ## Etappen
 
-1. **Machbarkeit:** ein deutsches Video mit mehreren Sprechern über die Kommandozeile laden, mit Parakeet V3, Parakeet Ultra und Whisper turbo transkribieren, Tempo und Sprecherzuordnung auf der RX 9060 XT vergleichen. Cookies je Browser testen.
-2. **Kern:** einzelnes Video, drei Schalter, Parakeet, Markdown-Export, Kommandozeile.
-3. **Ausbau:** Whisper, Sprechererkennung, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung.
+1. **Machbarkeit:** erledigt am 22.12.2026, Ergebnisse stehen oben.
+2. **Kern:** einzelnes Video, drei Schalter, Whisper turbo, Markdown-Export, Kommandozeile.
+3. **Ausbau:** Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung.
 4. **Mengen:** Playlists und Kanäle mit Auswahl, Warteschlange und Fortsetzen.
-5. **Cookies:** Browser-Erkennung, Dropdown, Pausen.
+5. **Cookies:** Browser-Erkennung, Dropdown, Prüfung der Anmeldung, Pausen. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** Theme, Sprachen, Tests, Paket.
 7. **Lokale Dateien:** eigene Audio- und Videodateien transkribieren, per Dateiauswahl, Hineinziehen und Kommandozeile. Setzt nur Etappe 3 voraus und kann vorgezogen werden.
 
@@ -139,3 +159,4 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 2. Die Audiodatei bleibt nach dem Transkribieren erhalten, abschaltbar.
 3. Eigene lokale Dateien sollen später ebenfalls transkribiert werden können.
 4. Name: `omatranscribe`, vorher `omawhisper`. "Omawhisper" (mohamedmansour) ist schon ein Diktier-Tool für Omarchy.
+5. Whisper turbo ist der Standard, Parakeet Ultra ersetzt Parakeet V3.
