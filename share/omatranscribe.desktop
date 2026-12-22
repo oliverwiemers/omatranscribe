@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Omatranscribe
+Comment=Download videos and transcribe them on this machine
+Comment[de]=Videos herunterladen und auf diesem Rechner transkribieren
+Exec=omatranscribe open %u
+Icon=omatranscribe
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=omatranscribe

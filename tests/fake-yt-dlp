@@ -1,0 +1,26 @@
+#!/bin/bash
+# Stands in for yt-dlp in the tests. It knows one video, info.json beside it; an
+# "error" file beside it is what it fails with, and a "hang" file makes the
+# download take half a minute.
+here="$(dirname "$0")"
+printf '%s\n' "$*" >> "$here/calls"
+if [[ " $* " == *" -J "* ]]; then
+  if [[ -f "$here/error" ]]; then cat "$here/error" >&2; exit 1; fi
+  cat "$here/info.json"
+  exit
+fi
+[[ -f "$here/hang" ]] && sleep 30
+extension=opus
+while (($#)); do
+  case "$1" in
+    -P) [[ "$2" == home:* ]] && home="${2#home:}"; shift ;;
+    -o) name="$2"; shift ;;
+    --remux-video) extension=mkv; shift ;;
+  esac
+  shift
+done
+name="${name%".%(ext)s"}"
+file="$home/${name//%%/%}.$extension"
+echo "PROGRESS 251 50 100 NA"
+cp "$here/sound.wav" "$file"
+echo "FILE $file"

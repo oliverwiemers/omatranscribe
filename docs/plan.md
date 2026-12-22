@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 22.12.2026. Status: Machbarkeit geprüft (Etappe 1), noch nichts gebaut.
+Stand: 22.12.2026. Status: Etappe 1 (Machbarkeit) und Etappe 2 (Kern) sind fertig.
 
 ## Ziel
 
@@ -54,8 +54,10 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 
 - Ist installiert (2026.12.12) und findet eine passende JavaScript-Laufzeit (Node 22), die YouTube-Downloads brauchen.
 - Audio: Original-Opus-Spur ohne Neukodierung, nicht die DRC-Variante mit angeglichener Lautstärke.
-- Video: AV1, sonst VP9, sonst H.264, mit Opus in MKV, ohne Neukodierung. Standard bis 1080p, höher wählbar.
-- Zusätzlich eine Option "Kompatibel": H.264 und AAC in MP4.
+- Video: AV1, sonst VP9, sonst H.264, mit Opus in MKV, ohne Neukodierung. Derzeit fest bis 1080p, eine höhere Auflösung wird später wählbar.
+- Später zusätzlich eine Option "Kompatibel": H.264 und AAC in MP4.
+- Die eigene yt-dlp-Konfiguration wird nicht gelesen, weil sie Namen und Formate ändern könnte. Die JavaScript-Laufzeit gibt die App deshalb selbst an.
+- Vorhandene Dateien werden wiederverwendet statt ersetzt. Ein neues Transkript bekommt einen Zähler, falls das alte bearbeitet wurde.
 - Playlists und Kanäle: erst die Liste laden und anzeigen, dann auswählen und starten. Bereits Geladenes wird übersprungen, ein Abbruch lässt sich fortsetzen.
 
 ### Transkription: transcribe.cpp
@@ -93,6 +95,8 @@ Sprechererkennung: Nemotron 3 Diarization (109 MB), bis zu 8 Sprecher.
 - Eine Person wurde auf zwei Sprecher aufgeteilt, vermutlich durch einen alten Einspieler mit anderem Klang. Deshalb braucht die App das Zusammenführen von Sprechern.
 - Einzelne eingestreute Wörter erzeugen Mini-Redebeiträge, vor allem bei Parakeet. Sehr kurze Beiträge sollten geglättet werden.
 
+Die Engine meldet keinen Fortschritt. Die App teilt das Audio deshalb an leisen Stellen in Stücke von etwa drei Minuten. Die Qualität leidet nicht: Die Abweichung zu Parakeet Ultra ist mit 8,6 % dieselbe wie am Stück.
+
 ### Transkriptformat
 
 Markdown ist das Hauptformat für KI:
@@ -120,6 +124,7 @@ Die Antwort als eigener Absatz.
 
 - Überschriften kommen aus den YouTube-Kapiteln, falls vorhanden.
 - Ein Zeitstempel pro Redebeitrag statt pro Zeile spart Tokens und bleibt zitierbar. Lange Beiträge werden in Absätze geteilt.
+- Ohne Sprechererkennung beginnt jeder Absatz mit seinem Zeitstempel. Absätze enden an Satzenden, nach Pausen oder ab etwa 400 Zeichen.
 - TXT: derselbe Text ohne Markdown und ohne Metadaten-Block.
 - SRT: immer mit Zeitstempeln, weil das Format sie verlangt. Der Schalter gilt nur für Markdown und TXT.
 - Playlists und Kanäle: eine Datei pro Video und eine `index.md` mit Links.
@@ -146,8 +151,8 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 ## Etappen
 
 1. **Machbarkeit:** erledigt am 22.12.2026, Ergebnisse stehen oben.
-2. **Kern:** einzelnes Video, drei Schalter, Whisper turbo, Markdown-Export, Kommandozeile.
-3. **Ausbau:** Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung.
+2. **Kern:** erledigt am 22.12.2026. Einzelnes Video, drei Schalter, Whisper turbo mit einmaligem Modell-Download, Markdown-Export, Kommandozeile. Das Testvideo (21:42) braucht vom Link bis zum Transkript 28 Sekunden.
+3. **Ausbau:** Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und Option "Kompatibel".
 4. **Mengen:** Playlists und Kanäle mit Auswahl, Warteschlange und Fortsetzen.
 5. **Cookies:** Browser-Erkennung, Dropdown, Prüfung der Anmeldung, Pausen. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** Theme, Sprachen, Tests, Paket.
