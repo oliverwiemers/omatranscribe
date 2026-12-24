@@ -13,7 +13,7 @@ struct VideoInfo {
     QString id;
     QString title;
     QString channel;
-    QString url;
+    QString url; // or the path of a file of one's own
     QString published; // ISO date, empty when unknown
     QString language;  // short code of the spoken language, empty when unknown
     qint64 durationMs = 0;
@@ -21,9 +21,9 @@ struct VideoInfo {
     QList<Chapter> chapters;
 };
 
-// What yt-dlp says about a link.
+// What yt-dlp says about a link, or ffprobe about a file.
 struct Probe {
-    enum Problem { None, Unreadable, Collection, Live };
+    enum Problem { None, Unreadable, Collection, Live, Silent };
     Problem problem = Unreadable;
     VideoInfo video;
 };

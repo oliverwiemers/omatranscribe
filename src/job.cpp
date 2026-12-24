@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "audio.h"
+#include "localfiles.h"
 #include "modelstore.h"
 #include "speakernames.h"
 #include "ytdlp.h"
@@ -40,6 +41,14 @@ QStringList JobOptions::models() const {
     return speakers ? QStringList{model, "speakers"} : QStringList{model};
 }
 
+JobOptions JobOptions::forFile() const {
+    JobOptions options = *this;
+    options.transcript = true;
+    options.audio = options.video = options.keepAudio = false;
+    options.login = {};
+    return options;
+}
+
 Job::Job(Transcriber *transcriber, ModelStore *models, const Tools &tools, QObject *parent)
     : QObject(parent), m_transcriber(transcriber), m_models(models), m_tools(tools) {
     connect(m_models, &ModelStore::progressed, this, [this](double fraction) {
@@ -65,8 +74,9 @@ Job::~Job() {
 void Job::start(const JobOptions &options) {
     if (running())
         return;
-    m_options = options;
-    m_options.url = normalizedUrl(options.url);
+    const QString file = localPath(options.url);
+    m_options = file.isEmpty() ? options : options.forFile();
+    m_options.url = file.isEmpty() ? normalizedUrl(options.url) : file;
     if (m_options.outputDirectory.isEmpty())
         m_options.outputDirectory = JobOptions::defaultOutputDirectory();
     m_video = {};
@@ -81,20 +91,27 @@ void Job::start(const JobOptions &options) {
     m_wantsLogin = false;
     m_cancel = false;
     m_work.reset();
-    setStage(LookingUp);
+    setStage(file.isEmpty() ? LookingUp : Preparing);
 
     if (m_options.url.isEmpty())
-        return fail(tr("That isn't a link. Paste the address of a video."));
+        return fail(tr("That isn't a link, and there is no file of that name."));
+    if (!file.isEmpty() && !QFileInfo::exists(file))
+        return fail(tr("There is no file %1.").arg(shortPath(file)));
+    if (QFileInfo(file).isDir()) {
+        m_isCollection = true;
+        return fail(tr("This is a folder, not a single file."));
+    }
     if (!m_options.wantsAnything())
         return fail(tr("Pick a transcript, audio or video first."));
     if (m_options.transcript && m_models->model(m_options.model).key.isEmpty())
         return fail(tr("There is no speech model called %1.").arg(m_options.model), true);
-    if (QStandardPaths::findExecutable(m_tools.ytDlp).isEmpty())
-        return fail(tr("%1 isn't installed.").arg("yt-dlp"), true);
-    if (QStandardPaths::findExecutable(m_tools.ffmpeg).isEmpty())
-        return fail(tr("%1 isn't installed.").arg("ffmpeg"), true);
+    if ((file.isEmpty() && lacks(m_tools.ytDlp, "yt-dlp")) || lacks(m_tools.ffmpeg, "ffmpeg"))
+        return;
     if (!QDir().mkpath(m_options.outputDirectory) || !QFileInfo(m_options.outputDirectory).isWritable())
         return fail(tr("Can't write to the folder %1.").arg(m_options.outputDirectory), true);
+
+    if (!file.isEmpty())
+        return lookAtFile();
 
     // Unfinished downloads live here, so nothing half done lands in the folder
     // and stopping leaves no trace.
@@ -151,6 +168,7 @@ void Job::lookUp() {
             return fail(tr("This is a playlist or a channel, not a single video."));
         case Probe::Live:
             return fail(tr("This is a live stream. Try again once it has ended."));
+        case Probe::Silent:
         case Probe::None:
             break;
         }
@@ -160,6 +178,18 @@ void Job::lookUp() {
             return fail(info.errorString());
         info.close();
         chooseMedia();
+    });
+}
+
+void Job::lookAtFile() {
+    run(m_tools.ffprobe, ffprobeArguments(m_options.url), [this](bool, const QByteArray &output, const QString &errors) {
+        const Probe probe = readFileProbe(output, m_options.url);
+        if (probe.problem == Probe::Silent)
+            return fail(tr("There is no sound in this file."));
+        if (probe.problem != Probe::None)
+            return fail(tr("This file can't be read as audio or video. %1").arg(errors.trimmed().section('\n', -1).section(": ", -1)).trimmed());
+        m_video = probe.video;
+        fetchModel();
     });
 }
 
@@ -290,8 +320,9 @@ void Job::fetchModel() {
 
 void Job::prepare() {
     setStage(Preparing);
+    const QString media = isLocal(m_options.url) ? m_options.url : QFileInfo(m_mediaPath).absoluteFilePath();
     run(m_tools.ffmpeg,
-        {"-nostdin", "-v", "error", "-i", QFileInfo(m_mediaPath).absoluteFilePath(), "-map", "0:a:0", "-ac", "1", "-ar",
+        {"-nostdin", "-v", "error", "-i", media, "-map", "0:a:0", "-ac", "1", "-ar",
          QString::number(kSampleRate), "-f", "s16le", "-"},
         [this](bool ok, const QByteArray &output, const QString &errors) {
             if (!ok)
@@ -380,7 +411,7 @@ QStringList Job::speakerNames() const {
 void Job::write() {
     if (m_transcript.segments.isEmpty()) {
         // The sound stays even when it wasn't wanted: it's all there is.
-        m_warnings << tr("There is no speech in this video, so there is no transcript.");
+        m_warnings << tr("There is no speech in it, so there is no transcript.");
         return end(Done);
     }
     for (const qint64 gap : std::as_const(m_transcript.gapsMs))
@@ -408,8 +439,9 @@ void Job::write() {
         m_transcriptPaths << path;
     }
 
-    // Only what this job downloaded; an older file was there to stay.
-    if (m_options.discardsAudio() && !m_reusedMedia && QFile::remove(m_mediaPath))
+    // Only what this job downloaded: an older file was there to stay, and one
+    // of the user's own is never even known by this path.
+    if (m_options.discardsAudio() && !m_mediaPath.isEmpty() && !m_reusedMedia && QFile::remove(m_mediaPath))
         m_mediaPath.clear();
     end(Done);
 }
@@ -431,6 +463,13 @@ void Job::fail(const QString &reason, bool stuck) {
     m_failure = reason;
     m_isStuck = stuck;
     end(Failed);
+}
+
+bool Job::lacks(const QString &program, const QString &name) {
+    if (!QStandardPaths::findExecutable(program).isEmpty())
+        return false;
+    fail(tr("%1 isn't installed.").arg(name), true);
+    return true;
 }
 
 bool Job::lostLogin(const QString &errors) {

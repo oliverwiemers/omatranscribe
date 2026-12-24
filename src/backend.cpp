@@ -14,19 +14,19 @@
 #include <QWindow>
 #include <algorithm>
 
-#include "folderpicker.h"
+#include "filepicker.h"
 #include "languages.h"
 #include "modelstore.h"
 #include "savedfiles.h"
 
-Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *picker, const Job::Tools &tools,
+Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picker, const Job::Tools &tools,
                  const QString &settingsFile, QObject *parent)
     : QObject(parent),
       m_settings(settingsFile.isEmpty()
                      ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omatranscribe/settings.ini"
                      : settingsFile,
                  QSettings::IniFormat),
-      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp),
+      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp, tools.ffprobe),
       m_loginCheck(tools.ytDlp) {
     // How someone likes their files is remembered. What to make of a link isn't:
     // every start offers a transcript.
@@ -98,12 +98,13 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
         ended();
     });
     if (m_picker) {
-        connect(m_picker, &FolderPicker::chosen, this, [this](const QString &folder) {
+        connect(m_picker, &FilePicker::filesChosen, this, &Backend::take);
+        connect(m_picker, &FilePicker::folderChosen, this, [this](const QString &folder) {
             m_options.outputDirectory = folder;
             m_settings.setValue("outputDirectory", folder);
             emit optionsChanged();
         });
-        connect(m_picker, &FolderPicker::failed, this, &Backend::problem);
+        connect(m_picker, &FilePicker::failed, this, &Backend::problem);
     }
 }
 
@@ -394,15 +395,44 @@ void Backend::removeModel(const QString &key) {
 
 bool Backend::isInPlaylist(const QString &link) { return ::isInPlaylist(normalizedUrl(link)); }
 
+bool Backend::isLocal(const QString &link) { return ::isLocal(link); }
+
 bool Backend::isListed(const QString &link, bool playlist) const {
-    return listed() && m_list.total() > 0 && normalizedUrl(link) == m_listUrl && (playlist || !m_listOnRequest);
+    if (!listed() || m_list.total() == 0)
+        return false;
+    if (!m_listFiles.isEmpty())
+        return link.trimmed().isEmpty();
+    return (isLocal(link) ? localPath(link) : normalizedUrl(link)) == m_listUrl && (playlist || !m_listOnRequest);
+}
+
+void Backend::take(const QStringList &sources) {
+    if (running())
+        return;
+    QStringList files;
+    for (const QString &source : sources)
+        if (const QString path = localPath(source); !path.isEmpty())
+            files << path;
+    if (files.size() > 1) {
+        emit taken({});
+        clearVoices();
+        forgetList();
+        m_keepRunning = std::make_unique<QEventLoopLocker>();
+        return readList({}, files);
+    }
+    const QString link = files.isEmpty() ? normalizedUrl(sources.value(0)) : shortPath(files.first());
+    if (link.isEmpty())
+        return;
+    emit taken(link);
+    // What is in a folder can be shown right away, unlike with a link.
+    if (QFileInfo(files.value(0)).isDir())
+        start(link);
 }
 
 void Backend::start(const QString &link, bool playlist) {
     if (running())
         return;
     // Someone who signed out since would be taken for anyone, without a word.
-    if (const Login login = m_options.login; login) {
+    if (const Login login = m_options.login; login && !isLocal(link) && !link.trimmed().isEmpty()) {
         findLogins();
         if (!m_options.login) {
             emit problem(tr("The login from %1 couldn't be read.").arg(login.browser));
@@ -416,18 +446,27 @@ void Backend::start(const QString &link, bool playlist) {
         m_keepRunning = std::make_unique<QEventLoopLocker>();
         return m_queue.start(m_options, m_reader.collection(), m_list.tickedPlaces());
     }
+    // Copied files, pasted.
+    if (const QStringList lines = link.split('\n', Qt::SkipEmptyParts); lines.size() > 1 && std::all_of(lines.begin(), lines.end(), ::isLocal))
+        return take(lines);
     m_keepRunning = std::make_unique<QEventLoopLocker>();
-    m_listUrl.clear();
-    m_listFolder.clear();
-    m_list.clear();
+    forgetList();
     m_listOnRequest = playlist && isInPlaylist(link);
-    m_queue.reset();
     emit listChanged();
     if (m_listOnRequest)
         return readList(normalizedUrl(link));
     JobOptions options = m_options;
     options.url = link;
     m_job.start(options);
+}
+
+void Backend::forgetList() {
+    m_listUrl.clear();
+    m_listFiles.clear();
+    m_listFolder.clear();
+    m_list.clear();
+    m_listOnRequest = false;
+    m_queue.reset();
 }
 
 void Backend::reload() {
@@ -437,12 +476,16 @@ void Backend::reload() {
     m_queue.reset();
     clearVoices();
     m_list.clear();
-    readList(m_listUrl);
+    readList(m_listUrl, m_listFiles);
 }
 
-void Backend::readList(const QString &url) {
+void Backend::readList(const QString &url, const QStringList &files) {
     m_listUrl = url;
-    m_reader.start(m_listUrl, m_options.login);
+    m_listFiles = files;
+    if (files.isEmpty())
+        m_reader.start(url, m_options.login);
+    else
+        m_reader.startFiles(files);
     emit listChanged();
     emit jobChanged();
 }
@@ -482,7 +525,12 @@ void Backend::ended() {
 
 void Backend::chooseFolder() {
     if (m_picker)
-        m_picker->choose(m_options.outputDirectory);
+        m_picker->chooseFolder(m_options.outputDirectory);
+}
+
+void Backend::chooseFiles() {
+    if (m_picker && !running())
+        m_picker->chooseFiles();
 }
 
 void Backend::openTranscript() {
@@ -514,11 +562,6 @@ void Backend::copyTranscript() {
     emit copied();
 }
 
-QString Backend::shortPath(const QString &path) {
-    const QString home = QDir::homePath();
-    return path == home || path.startsWith(home + '/') ? '~' + path.mid(home.size()) : path;
-}
-
 // Someone who closed the window, or looks at another, learns how it went.
 void Backend::announce() {
     const QWindowList windows = QGuiApplication::allWindows();
@@ -530,7 +573,7 @@ void Backend::announce() {
     const QString folder = listed() ? m_queue.folder() : m_job.options().outputDirectory;
     QStringList lines{failed ? failure() : tr("Saved to %1").arg(shortPath(folder))};
     if (listed() && m_queue.failed() > 0)
-        lines.prepend(tr("%Ln videos didn't work.", "", m_queue.failed()));
+        lines.prepend(tr("%Ln didn't work", "", m_queue.failed()));
     QDBusMessage message = QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                                           "org.freedesktop.Notifications", "Notify");
     message << QString("Omatranscribe") << uint(0) << QString("omatranscribe")

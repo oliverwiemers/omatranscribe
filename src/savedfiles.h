@@ -19,7 +19,7 @@ public:
     // The video file, or else the audio.
     QString media(const ListedVideo &video) const;
     // The options to get what is still missing; they want nothing when all is there.
-    JobOptions missing(const JobOptions &options, const ListedVideo &video) const;
+    JobOptions missing(const JobOptions &wanted, const ListedVideo &video) const;
 
     // The folder for a list, inside the one picked: the one it had before, also
     // if the list was renamed since.

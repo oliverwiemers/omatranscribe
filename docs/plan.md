@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 24.12.2026. Status: Etappen 1 bis 6 sind fertig.
+Stand: 24.12.2026. Status: Alle sieben Etappen sind fertig.
 
 ## Ziel
 
@@ -13,6 +13,7 @@ YouTube-Link einfügen (Video, Playlist oder Kanal), herunterladen und lokal tra
 - Ein Eingabefeld für Video-, Playlist- und Kanal-Links.
 - Auswahl: nur Video, nur Audio, Video und Audio.
 - Möglichst optimierte Formate.
+- Eigene Audio- und Videodateien, einzeln, mehrere oder ganze Ordner.
 - Optional Download mit den Cookies eines Browsers. Das Dropdown zeigt nur Browser mit YouTube-Anmeldung.
 
 ### Transkription
@@ -76,6 +77,17 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 - Laufende und angekündigte Livestreams sind in der Liste gesperrt. Videos nur für Mitglieder und private Videos lassen sich mit einer Anmeldung anhaken, sind es aber nicht von selbst: Eine Anmeldung ist noch keine Mitgliedschaft. Scheitern sie, zählen sie nicht zu den fünf Fehlern, nach denen die Warteschlange anhält.
 - Ein Link wie `watch?v=…&list=…` meint das Video. Ein Haken macht daraus die ganze Playlist.
 - In der Kommandozeile braucht eine Liste `--items 1-20` oder `--all`, damit niemand versehentlich Tausende Videos lädt. `omatranscribe list` zeigt sie vorher.
+
+### Eigene Dateien
+
+- Eine Datei steht überall dort, wo ein Link stehen kann. Ein Ordner verhält sich wie eine Playlist: eigene Liste, eigener Ausgabeordner, `index.md`, in der Kommandozeile `--items` oder `--all`. Unterordner gehören dazu, versteckte nicht.
+- Das Original wird nur gelesen. Es gibt nur ein Transkript zu speichern, deshalb verschwinden die Schalter für Audio und Video, sobald eine Datei im Feld steht. Beim Hineinziehen meldet die App dem Dateimanager immer "kopieren", nie "verschieben".
+- Transkripte landen im gewählten Ordner wie alle anderen, nicht neben der Datei.
+- Wiedererkannt wird eine Datei an ihrem Inhalt: Größe und 16 über die Datei verteilte Stücke von 64 KB ergeben zehn Zeichen im Dateinamen. Umbenennen und Verschieben ändert daran nichts, und auch große Filme sind sofort geprüft.
+- Der Titel ist der Dateiname, nicht der Titel aus den Metadaten: Der ist oft leer oder falsch. Kapitel (Hörbücher, Podcasts) werden zu Überschriften. Die Sprache wird erkannt, weil die Angabe in den Dateien häufig nur ein Vorgabewert ist.
+- Pausen zwischen den Dateien gibt es nicht, und kaputte Dateien halten die Liste nicht an.
+- Langer Test: Eine Aufnahme von 10 Stunden braucht mit Whisper und Sprechererkennung knapp 11 Minuten und höchstens 2,1 GB Arbeitsspeicher. Die Grafikkarte war dabei nicht frei, nebenher lief ein anderer Durchgang.
+- Kein Eintrag als Programm für Audio- und Videodateien: Für manche Typen ist unter Omarchy keines festgelegt (`.opus`), dort würde die App sonst ungefragt zum Standard.
 
 ### Transkription: transcribe.cpp
 
@@ -201,7 +213,7 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 4. **Mengen:** erledigt am 24.12.2026. Playlists und Kanäle mit Auswahl, Warteschlange, Fortsetzen, Pausen und Übersicht. Fünf Folgen einer echten Playlist (zusammen 62 Minuten) brauchen vom Link bis zu Transkripten mit Sprechern 86 s.
 5. **Cookies:** erledigt am 24.12.2026. Dropdown mit den angemeldeten Browsern, Prüfung der Anmeldung, eigene Pausen, `--browser` und `omatranscribe browsers`. "Später ansehen", die Abos und ein altersbeschränktes Video funktionieren damit. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** erledigt am 24.12.2026. Gesamtfortschritt, Sortierung, Sprachwahl und Sprecher in Listen, lesbare Farben in allen Themes, Skill für Agenten (`omatranscribe skill install`) und ein pacman-Paket (`bin/package`).
-7. **Lokale Dateien:** eigene Audio- und Videodateien transkribieren, per Dateiauswahl, Hineinziehen und Kommandozeile. Setzt nur Etappe 3 voraus und kann vorgezogen werden.
+7. **Lokale Dateien:** erledigt am 24.12.2026. Eigene Audio- und Videodateien und ganze Ordner, per Dateiauswahl, Hineinziehen, Einfügen und Kommandozeile.
 
 ## Entscheidungen (22.12.2026)
 

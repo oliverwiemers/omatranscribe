@@ -1,23 +1,27 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDirIterator>
 #include <QList>
 #include <QObject>
 #include <QSet>
-#include <QString>
+#include <QStringList>
+#include <memory>
 
 #include "command.h"
 #include "logins.h"
+#include "videoinfo.h"
 
-// A video as a playlist or a channel lists it, before it was looked up itself.
+// A video as a playlist or a channel lists it, before it was looked up itself,
+// or a file of one's own.
 struct ListedVideo {
     // Private is one's own or shared with someone, Gone is private or deleted
-    // for whoever asked.
-    enum Obstacle { None, Live, Upcoming, Gone, Private, Members };
+    // for whoever asked, Silent is a file without sound.
+    enum Obstacle { None, Live, Upcoming, Gone, Private, Members, Silent };
 
     QString id;
     QString title; // some sites list none
-    QString url;
+    QString url;           // or the path of the file
     qint64 durationMs = 0; // 0 when the list doesn't say, as with Shorts
     int section = 0;       // into Collection::sections
     Obstacle obstacle = None;
@@ -26,7 +30,8 @@ struct ListedVideo {
     bool canGet(bool withLogin) const { return obstacle == None || (withLogin && (obstacle == Private || obstacle == Members)); }
 };
 
-// A playlist, or everything on a channel. Without an id it is just some links.
+// A playlist, everything on a channel, or a folder. Without an id it is just
+// some links or files.
 struct Collection {
     QString id;
     QString title;
@@ -39,6 +44,8 @@ struct Collection {
 
     // Takes one line of yt-dlp's list; false when it has no new video in it.
     bool add(const QByteArray &json);
+    // Takes what readFileProbe() made of a file; false when it has the same already.
+    bool add(const Probe &file);
 
 private:
     QSet<QString> m_known;
@@ -51,20 +58,23 @@ bool isYouTube(const QString &url);
 // The id in a link to a YouTube video, or nothing.
 QString youTubeId(const QString &url);
 
-// Reads a list with yt-dlp. A big channel takes a minute, so the videos arrive
-// a few at a time and can be used as they do.
+// Reads a list with yt-dlp, or files with ffprobe. A big channel takes a minute,
+// so the videos arrive a few at a time and can be used as they do.
 class CollectionReader : public QObject {
     Q_OBJECT
 
 public:
-    explicit CollectionReader(const QString &ytDlp, QObject *parent = nullptr);
+    explicit CollectionReader(const QString &ytDlp, const QString &ffprobe = "ffprobe", QObject *parent = nullptr);
 
-    // At most the first this many, or all with 0.
+    // At most the first this many, or all with 0. The url may be the path of a
+    // folder, for all sound and video in it and in the folders it holds.
     void start(const QString &url, const Login &login = {}, int most = 0);
+    // Files, and what is in the folders among them.
+    void startFiles(const QStringList &paths, int most = 0);
     // Keeps what has arrived, and ends.
     void stop();
 
-    bool running() const { return m_command.running(); }
+    bool running() const { return m_command.running() || m_readingFiles; }
     const Collection &collection() const { return m_collection; }
     // Empty when there are videos, and the login was of use.
     QString failure() const { return m_failure; }
@@ -76,7 +86,16 @@ signals:
     void ended();
 
 private:
-    QString m_ytDlp;
+    void begin(int most);
+    void walk();
+    void nextFile();
+    void endFiles(const QString &failure = {});
+
+    QString m_ytDlp, m_ffprobe;
+    // The paths to look at, the folder it is in and what that has, and the files.
+    QStringList m_paths, m_inFolder, m_files;
+    std::unique_ptr<QDirIterator> m_folder;
+    bool m_readingFiles = false;
     int m_most = 0;
     bool m_onlyLists = false, m_stopped = false, m_wantsLogin = false;
     Collection m_collection;

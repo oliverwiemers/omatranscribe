@@ -4,9 +4,9 @@
 # from the repository, without a release to download.
 
 pkgname=omatranscribe
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
-pkgdesc='Download videos and turn what is said in them into text, on this machine'
+pkgdesc='Turn what is said in videos and recordings into text, on this machine'
 arch=('x86_64' 'aarch64')
 url='https://github.com/oliverwiemers/omatranscribe'
 license=('MIT')

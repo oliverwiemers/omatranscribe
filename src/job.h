@@ -18,7 +18,7 @@ class ModelStore;
 class QThread;
 
 struct JobOptions {
-    QString url;
+    QString url; // or the path of a file of one's own
     Login login; // for YouTube
     bool transcript = true;
     bool audio = true;
@@ -43,12 +43,16 @@ struct JobOptions {
     // The keys of the models it takes.
     QStringList models() const;
     bool discardsAudio() const { return transcript && !video && !keepAudio; }
+    // The same for a file of one's own, of which a transcript is all there is
+    // to get.
+    JobOptions forFile() const;
 
     static QString defaultOutputDirectory();
 };
 
 // One link, from pasted to done: look it up, download it, transcribe it, write
-// the files. The window and the command line both drive this.
+// the files. Or one file, which is only read. The window and the command line
+// both drive this.
 class Job : public QObject {
     Q_OBJECT
 
@@ -80,10 +84,11 @@ public:
     // Without their speakers' names, which are beside it: "Speaker 1" and so on.
     const Transcript &transcript() const { return m_transcript; }
     QStringList speakerNames() const;
+    // What it saved, so nothing for a file of one's own.
     QString mediaPath() const { return m_mediaPath; }
     QString language() const { return m_transcript.language; }
     QString failure() const { return m_failure; }
-    // It failed because the link leads to many videos.
+    // It failed because the link leads to many videos, or the path to a folder.
     bool isCollection() const { return m_isCollection; }
     // It failed at something that would fail the next video too.
     bool isStuck() const { return m_isStuck; }
@@ -107,6 +112,7 @@ private:
     void inBackground(std::function<void()> work, std::function<void()> then);
     Transcriber::Progress progressFromThread();
     void lookUp();
+    void lookAtFile();
     void chooseMedia();
     void useOrDownload(const QString &name);
     void download(const QString &name);
@@ -118,6 +124,8 @@ private:
     void setStage(Stage stage);
     void setProgress(double progress);
     void fail(const QString &reason, bool stuck = false);
+    // Fails, and is true, if the program isn't there.
+    bool lacks(const QString &program, const QString &name);
     // Fails, and is true, if yt-dlp couldn't use the login.
     bool lostLogin(const QString &errors);
     // With what yt-dlp said.

@@ -3,13 +3,16 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
+#include <QDragEnterEvent>
 #include <QFile>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLockFile>
+#include <QMimeData>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -27,10 +30,11 @@
 #include "audio.h"
 #include "backend.h"
 #include "cli.h"
-#include "folderpicker.h"
 #include "collection.h"
+#include "filepicker.h"
 #include "job.h"
 #include "languages.h"
+#include "localfiles.h"
 #include "logins.h"
 #include "modelstore.h"
 #include "queue.h"
@@ -118,10 +122,12 @@ public:
     QString hint;
 };
 
-class FakePicker : public FolderPicker {
+class FakePicker : public FilePicker {
 public:
-    void choose(const QString &) override { emit chosen(answer); }
+    void chooseFolder(const QString &) override { emit folderChosen(answer); }
+    void chooseFiles() override { emit filesChosen(files); }
     QString answer;
+    QStringList files;
 };
 
 // A line of yt-dlp's list: a video of a channel's tab, or of a playlist.
@@ -229,6 +235,16 @@ struct Studio {
     QString folder() const { return out + "/Kurs - Teil - 1 [PL1]"; }
     bool has(const QString &id, const QString &ending) const {
         return QFile::exists(folder() + "/Ein 100% gutes Gespräch [" + id + ']' + ending);
+    }
+
+    // A sound file of the user's own, unlike any with another name; its path.
+    QString record(const QString &name) const {
+        const QString path = dir.filePath("own/" + name);
+        QDir().mkpath(QFileInfo(path).path());
+        QByteArray sound = read(dir.filePath("bin/sound.wav"));
+        sound.replace(1000, 32, QCryptographicHash::hash(name.toUtf8(), QCryptographicHash::Sha256));
+        write(path, sound);
+        return path;
     }
 
     JobOptions options() const {
@@ -412,6 +428,63 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// The window with a studio behind it, which knows nothing of the desktop's
+// language and theme.
+struct Window {
+    Studio studio;
+    FakePicker picker;
+    Translator translator{studio.dir.filePath("language")};
+    Theme theme{studio.dir.path()};
+    Backend backend{&studio.transcriber, studio.models.get(), &picker, studio.tools, studio.dir.filePath("settings.ini")};
+    QQmlApplicationEngine engine;
+    QStringList warnings;
+    QQuickWindow *window = nullptr;
+
+    Window() {
+        QCoreApplication::installTranslator(&translator);
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        if (window && QTest::qWaitForWindowExposed(window)) {
+            window->requestActivate();
+            (void)QTest::qWaitForWindowActive(window);
+        }
+    }
+    ~Window() { QCoreApplication::removeTranslator(&translator); }
+
+    QQuickItem *find(const char *name) const { return item(window->contentItem(), name); }
+    QString text(const char *name) const { return find(name)->property("text").toString(); }
+    void click(QQuickItem *target) const {
+        QTest::mouseClick(window, Qt::LeftButton, {}, target->mapToScene(target->boundingRect().center()).toPoint());
+    }
+    // Drags these over the window, and drops them if it takes them.
+    Qt::DropAction drop(const QList<QUrl> &urls, bool *hinted = nullptr) const {
+        QMimeData data;
+        data.setText("text");
+        if (!urls.isEmpty())
+            data.setUrls(urls);
+        const QPointF at(100, 100);
+        QDragEnterEvent enter(at, Qt::MoveAction | Qt::CopyAction, &data, Qt::LeftButton, {});
+        QCoreApplication::sendEvent(window, &enter);
+        if (hinted)
+            *hinted = find("dropHint")->isVisible();
+        if (!enter.isAccepted()) {
+            QDragLeaveEvent leave;
+            QCoreApplication::sendEvent(window, &leave);
+            return Qt::IgnoreAction;
+        }
+        QDropEvent drop(at, Qt::MoveAction | Qt::CopyAction, &data, Qt::LeftButton, {});
+        QCoreApplication::sendEvent(window, &drop);
+        return drop.isAccepted() ? drop.dropAction() : Qt::IgnoreAction;
+    }
+};
+
 } // namespace
 
 class OmatranscribeTests : public QObject {
@@ -447,6 +520,67 @@ private slots:
         QVERIFY(name.toUtf8().size() < 200);
         QCOMPARE(QString::fromUtf8(name.toUtf8()), name);
         QVERIFY(!name.contains(QChar::ReplacementCharacter));
+    }
+
+    void filesAreRecognized() {
+        const QString home = QDir::homePath();
+        QCOMPARE(localPath(" /a/b c.mp3\n"), QString("/a/b c.mp3"));
+        QCOMPARE(localPath("~/x/"), home + "/x");
+        QCOMPARE(localPath("~"), home);
+        QCOMPARE(localPath("file:///a/100%25%20%231%3F.mp3"), QString("/a/100% #1?.mp3"));
+        for (const char *not_a_path : {"", "talk.mp3", "~x/talk.mp3", "https://youtu.be/abc", "youtu.be/abc"})
+            QVERIFY2(localPath(not_a_path).isEmpty(), not_a_path);
+        QCOMPARE(shortPath(home + "/x"), QString("~/x"));
+        QCOMPARE(shortPath(home + "x"), home + "x");
+
+        // On the command line one from the current folder will do, if it is there.
+        const Studio studio;
+        const QString talk = studio.record("a.b/talk.mp3"), before = QDir::currentPath();
+        QVERIFY(QDir::setCurrent(studio.dir.filePath("own")));
+        QCOMPARE(QFileInfo(sourceIn("a.b/talk.mp3")).canonicalFilePath(), QFileInfo(talk).canonicalFilePath());
+        QCOMPARE(sourceIn("a.b/other.mp3"), QString("https://a.b/other.mp3"));
+        QCOMPARE(sourceIn("talk.mp3"), QString());
+        QVERIFY(!isCommandLine({"a.b/talk.mp3"}) && !isCommandLine({"/a/talk.mp3"}) && isCommandLine({"talk.mp3"}));
+        QVERIFY(QDir::setCurrent(before));
+
+        QVERIFY(looksLikeMedia("/a/B.MP3") && looksLikeMedia("a.m4b") && !looksLikeMedia("a.ts") && !looksLikeMedia("mp3"));
+    }
+
+    void filesAreKnownByWhatIsInThem() {
+        const Studio studio;
+        const QString one = studio.record("one.wav"), two = studio.record("two.wav");
+        const QString id = contentId(one);
+        QCOMPARE(id.size(), 10);
+        QVERIFY(id != contentId(two));
+        QVERIFY(QFile::rename(one, studio.dir.filePath("own/renamed.wav")));
+        QCOMPARE(contentId(studio.dir.filePath("own/renamed.wav")), id);
+        QCOMPARE(contentId(one), QString());
+        QCOMPARE(contentId(studio.dir.path()), QString());
+
+        // Big ones that begin and end alike, as the tracks of one recording do.
+        QByteArray track(8 << 20, '\0');
+        write(one, track);
+        const QString silent = contentId(one);
+        track.replace(3 << 20, 1 << 20, QByteArray(1 << 20, 'x'));
+        write(one, track);
+        QVERIFY(contentId(one) != silent);
+        QVERIFY(folderId("/a") != folderId("/b"));
+    }
+
+    void probeReadsAFile() {
+        const Studio studio;
+        const QString path = studio.record("Folge 1.2.wav");
+        const Probe probe = readFileProbe(R"({"streams": [{"codec_type": "video"}, {"codec_type": "audio"}], "format": {"duration": "61.5"},
+            "chapters": [{"start_time": "0.000000", "tags": {"title": "Anfang"}}, {"start_time": "5.5"}, {"start_time": "9.5", "tags": {"title": "Ende"}}]})", path);
+        QCOMPARE(probe.problem, Probe::None);
+        QCOMPARE(probe.video.title, QString("Folge 1.2"));
+        QCOMPARE(probe.video.url, path);
+        QCOMPARE(probe.video.durationMs, 61500);
+        QCOMPARE(probe.video.chapters.size(), 2);
+        QCOMPARE(probe.video.chapters[1].startMs, 9500);
+        QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "video"}]})", path).problem, Probe::Silent);
+        QCOMPARE(readFileProbe("{}", path).problem, Probe::Unreadable);
+        QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "audio"}]})", "/nowhere.wav").problem, Probe::Unreadable);
     }
 
     void probeReadsAVideo() {
@@ -1197,6 +1331,113 @@ private slots:
         QVERIFY(studio.has("b", ".md"));
     }
 
+    void queueTakesFiles() {
+        Studio studio;
+        const auto job = studio.job();
+        CollectionReader reader(studio.tools.ytDlp);
+        Queue queue(job.get());
+        QSignalSpy listed(&reader, &CollectionReader::ended), ended(&queue, &Queue::ended), skipped(&queue, &Queue::skippedOne);
+        const QString first = studio.record("Teil 2.wav");
+        studio.record("Teil 10.wav");
+        reader.start(studio.dir.filePath("own"));
+        QTRY_COMPARE(listed.count(), 1);
+
+        // Nobody turns away who asks a disk too fast.
+        queue.setPace({0, 60000}, {0, 60000});
+        JobOptions options = studio.options();
+        options.video = true;
+        options.login = kLogin;
+        queue.start(options, reader.collection(), {0, 1});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.saved(), 2);
+        QCOMPARE(studio.calls(), 0);
+        QVERIFY(QFileInfo(queue.folder()).fileName().startsWith("own ["));
+        const QByteArray index = read(queue.indexPath());
+        QVERIFY(index.contains("\nfolder: \"" + studio.dir.filePath("own").toUtf8()) && !index.contains("url:"));
+        QVERIFY(index.indexOf("- [Teil 2]") > 0 && index.indexOf("- [Teil 2]") < index.indexOf("- [Teil 10]"));
+
+        // Only what is new is done, whatever the old ones are called by now.
+        QVERIFY(QFile::rename(first, studio.dir.filePath("own/Umbenannt.wav")));
+        studio.record("Teil 11.wav");
+        reader.start(studio.dir.filePath("own"));
+        QTRY_COMPARE(listed.count(), 2);
+        queue.start(options, reader.collection(), {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
+        QCOMPARE(queue.saved(), 1);
+        QCOMPARE(queue.skipped(), 2);
+        QCOMPARE(QDir(queue.folder()).entryList(QDir::Files).size(), 4);
+
+        // Broken ones say nothing about the next.
+        Collection broken;
+        for (const QString name : {"a", "b", "c", "d", "e", "f"})
+            broken.videos << ListedVideo{{}, name, "/nowhere/" + name, 0, 0, ListedVideo::None};
+        queue.start(options, broken, {0, 1, 2, 3, 4, 5});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.failed(), 6);
+    }
+
+    void readerListsFiles() {
+        const Studio studio;
+        const QString own = studio.dir.filePath("own"), second = studio.record("CD 2/01.wav"), tenth = studio.record("CD 10/01.wav");
+        const QString loose = studio.record("z.wav"), hidden = studio.record(".secret/x.wav");
+        QVERIFY(QFile::copy(second, own + "/CD 10/again.wav"));
+        QVERIFY(write(own + "/broken.mp3", "nothing") && write(own + "/notes.txt", "nothing"));
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy grew(&reader, &CollectionReader::grew), ended(&reader, &CollectionReader::ended);
+        const auto files = [&] {
+            QStringList paths;
+            for (const ListedVideo &file : reader.collection().videos)
+                paths << file.url;
+            return paths;
+        };
+        reader.start(own);
+        QVERIFY(reader.running());
+        QTRY_COMPARE(ended.count(), 1);
+        QVERIFY(!reader.running() && reader.failure().isEmpty());
+        QCOMPARE(files(), (QStringList{own + "/broken.mp3", loose, second, tenth}));
+        QCOMPARE(grew.count(), 4);
+        QCOMPARE(studio.calls(), 0);
+        const Collection folder = reader.collection();
+        QCOMPARE(folder.title, QString("own"));
+        QCOMPARE(folder.id, folderId(own));
+        QCOMPARE(folder.videos[0].obstacle, ListedVideo::Silent);
+        QVERIFY(!folder.videos[0].canGet(true));
+        QCOMPARE(folder.videos[2].title, QString("01"));
+        QCOMPARE(folder.videos[2].durationMs, 1000);
+        QCOMPARE(folder.videos[2].id, contentId(second));
+        // Which of the two "01" is which.
+        VideoList list;
+        list.grow(folder);
+        QCOMPARE(list.data(list.index(0), VideoList::NoteRole).toString(), QString("No sound in it"));
+        QCOMPARE(list.data(list.index(1), VideoList::NoteRole).toString(), QString());
+        QCOMPARE(list.data(list.index(3), VideoList::NoteRole).toString(), QString("CD 10"));
+        QCOMPARE(list.tickedPlaces(), (QList<int>{1, 2, 3}));
+
+        reader.start(own, {}, 2);
+        QTRY_COMPARE(ended.count(), 2);
+        QCOMPARE(reader.collection().videos.size(), 2);
+        // Those picked by hand come in that order, and make no list with a name.
+        reader.startFiles({hidden, loose, own + "/CD 2"});
+        QTRY_COMPARE(ended.count(), 3);
+        QCOMPARE(files(), (QStringList{hidden, loose, second}));
+        QVERIFY(reader.collection().id.isEmpty() && reader.collection().title.isEmpty());
+
+        QVERIFY(QDir().mkpath(own + "/empty"));
+        reader.start(own + "/empty");
+        QTRY_COMPARE(ended.count(), 4);
+        QVERIFY(reader.failure().contains("no audio or video"));
+        reader.start(own);
+        reader.stop();
+        QTRY_COMPARE(ended.count(), 5);
+        QVERIFY(reader.stopped() && !reader.running());
+        CollectionReader without(studio.tools.ytDlp, "/nowhere/ffprobe");
+        QSignalSpy gaveUp(&without, &CollectionReader::ended);
+        without.start(own);
+        QTRY_COMPARE(gaveUp.count(), 1);
+        QVERIFY(without.failure().contains("ffmpeg"));
+    }
+
     void readerUsesWhatArrived() {
         Studio studio;
         CollectionReader reader(studio.tools.ytDlp);
@@ -1584,6 +1825,62 @@ private slots:
         options.outputDirectory = "/proc/nowhere";
         studio.tools.ytDlp = "true";
         QVERIFY(studio.finish(options)->failure().contains("/proc/nowhere"));
+        QCOMPARE(leftovers(), QStringList());
+    }
+
+    void jobReadsAFileAndLeavesIt() {
+        Studio studio;
+        // Nothing here is to be fetched.
+        studio.tools.ytDlp = "/nowhere/yt-dlp";
+        const QString path = studio.record("100% \"gut\" #1? ä.wav");
+        const QByteArray before = read(path);
+        const QDateTime changed = QFileInfo(path).lastModified();
+        // The worst that can be asked for: only the transcript is to stay.
+        JobOptions options = studio.options();
+        options.url = QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded);
+        options.transcript = false;
+        options.keepAudio = false;
+        options.video = true;
+        options.login = kLogin;
+        auto job = studio.finish(options);
+        QVERIFY2(job->stage() == Job::Done, qPrintable(job->failure()));
+        const QString name = "100% gut #1 ä [" + contentId(path) + ']';
+        QCOMPARE(studio.files(), QStringList{name + ".md"});
+        QCOMPARE(job->mediaPath(), QString());
+        QCOMPARE(job->warnings(), QStringList());
+        QCOMPARE(read(path), before);
+        QCOMPARE(QFileInfo(path).lastModified(), changed);
+        QCOMPARE(QDir(studio.dir.filePath("own")).entryList(QDir::Files).size(), 1);
+        const QString text = QString::fromUtf8(read(job->transcriptPaths().value(0)));
+        QVERIFY(text.contains("title: \"100% \\\"gut\\\" #1? ä\"\nfile: \"/"));
+        QVERIFY(!text.contains("url:"));
+        QVERIFY(text.contains("Guten Tag. Wie geht es?"));
+        QCOMPARE(size_t(studio.transcriber.samples), size_t(kSampleRate));
+        QCOMPARE(studio.transcriber.hint, QString()); // it is for the model to hear
+
+        // Saving next to it, and stopping, do it no harm either.
+        options.outputDirectory = studio.dir.filePath("own");
+        QCOMPARE(studio.finish(options)->stage(), Job::Done);
+        studio.transcriber.wait = true;
+        job = studio.job();
+        job->start(options);
+        QTRY_COMPARE(job->stage(), Job::Transcribing);
+        job->cancel();
+        QTRY_COMPARE(job->stage(), Job::Cancelled);
+        QCOMPARE(read(path), before);
+
+        options.url = studio.dir.filePath("own/missing.wav");
+        QVERIFY(studio.finish(options)->failure().contains("There is no file "));
+        options.url = studio.dir.filePath("own");
+        QVERIFY(studio.finish(options)->isCollection());
+        QImage picture(8, 8, QImage::Format_RGB32);
+        picture.fill(Qt::red);
+        options.url = studio.dir.filePath("own/picture.png");
+        QVERIFY(picture.save(options.url));
+        QCOMPARE(studio.finish(options)->failure(), QString("There is no sound in this file."));
+        options.url = studio.dir.filePath("own/broken.mp3");
+        QVERIFY(write(options.url, "nothing"));
+        QVERIFY(studio.finish(options)->failure().startsWith("This file can't be read as audio or video. "));
         QCOMPARE(leftovers(), QStringList());
     }
 
@@ -2060,6 +2357,60 @@ private slots:
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
     }
 
+    void commandLineTakesFiles() {
+        Studio studio;
+        const QString own = studio.dir.filePath("own"), one = studio.record("1.wav");
+        QVERIFY(write(own + "/broken.mp3", "nothing"));
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        // No model is here, so nothing may get as far as needing one.
+        environment.insert("XDG_DATA_HOME", studio.dir.filePath("data"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        process.setProcessEnvironment(environment);
+        process.setWorkingDirectory(own);
+        const auto run = [&](const QStringList &arguments) {
+            if (process.isOpen()) {
+                process.readAllStandardOutput();
+                process.readAllStandardError();
+            }
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        const auto object = [&] { return QJsonDocument::fromJson(process.readAllStandardOutput()).object(); };
+        const QStringList to{"--output-dir", studio.out, "--json"};
+
+        QCOMPARE(run({"list", "."}), 0);
+        const QString listing = QString::fromUtf8(process.readAllStandardOutput());
+        QVERIFY2(listing.startsWith("1\t00:00:01\t/") && listing.contains("/own/1.wav\t1\n2\t-\t"), qPrintable(listing));
+        QVERIFY(listing.endsWith("broken (no sound in it)\n"));
+        QCOMPARE(run({"get", "1.wav", "--no-transcript", "--audio"}), 2);
+        QCOMPARE(run(QStringList{"get", "."} + to), 1);
+        QVERIFY(process.readAllStandardError().contains("--items"));
+        QCOMPARE(run(QStringList{"get", "missing.wav"} + to), 1);
+        QVERIFY(object().value("error").toString().contains("no file of that name"));
+        QCOMPARE(run(QStringList{"get", "broken.mp3"} + to), 1);
+        QVERIFY(object().value("error").toString().contains("can't be read"));
+
+        // What is there is known by what is in the file, in both ways to ask.
+        const QString name = "Old name [" + contentId(one) + "].md";
+        const QString folder = studio.out + "/own [" + folderId(QFileInfo(one).canonicalPath()) + ']';
+        QVERIFY(QDir().mkpath(folder) && write(studio.out + '/' + name, "text") && write(folder + '/' + name, "text"));
+        QCOMPARE(run(QStringList{"get", ".", "--all"} + to), 0);
+        QJsonArray files = object().value("videos").toArray();
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files[0].toObject().value("status").toString(), QString("unavailable"));
+        QCOMPARE(files[1].toObject().value("status").toString(), QString("present"));
+        QCOMPARE(files[1].toObject().value("transcripts").toObject().value("md").toString(), folder + '/' + name);
+        QCOMPARE(run(QStringList{"get", "1.wav", "broken.mp3", one} + to), 1);
+        files = object().value("videos").toArray();
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files[0].toObject().value("status").toString(), QString("present"));
+        QVERIFY(files[0].toObject().value("file").toString().endsWith("/own/1.wav") && files[0].toObject().value("url").isNull());
+        QCOMPARE(files[1].toObject().value("status").toString(), QString("failed"));
+        QVERIFY(files[1].toObject().value("file").toString().endsWith("/own/broken.mp3"));
+    }
+
     void commandLineUsesALogin() {
         Studio studio;
         const Browsers browsers;
@@ -2459,7 +2810,6 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
-        engine.rootContext()->setContextProperty("initialUrl", QString());
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -2758,6 +3108,98 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowTakesFiles() {
+        Window w;
+        QVERIFY(w.window);
+        Studio &studio = w.studio;
+        Backend &backend = w.backend;
+        w.picker.answer = studio.out;
+        backend.chooseFolder();
+        const QString one = studio.record("100% #1? ä.wav"), two = studio.record("sub/two.wav"), broken = studio.dir.filePath("own/broken.mp3");
+        QVERIFY(write(broken, "nothing"));
+        auto *start = w.find("startButton"), *url = w.find("urlField");
+        QVERIFY(w.find("filesHint")->isVisible() && w.find("transcriptBox")->isVisible() && w.find("loginChoice")->isVisible());
+
+        // One goes into the field, and leaves nothing but the transcript to choose.
+        w.picker.files = {one};
+        backend.setTranscript(false);
+        backend.setAudio(false);
+        w.click(w.find("filesButton"));
+        QCOMPARE(url->property("text").toString(), shortPath(one));
+        QVERIFY(!w.find("transcriptBox")->isVisible() && !w.find("loginChoice")->isVisible());
+        QVERIFY(w.find("markdownBox")->isVisible() && w.find("modelChoice")->isVisible());
+        QVERIFY(w.text("resultText").contains("Your own files stay"));
+        QVERIFY(start->isEnabled());
+        backend.setMarkdown(false);
+        QVERIFY(!start->isEnabled());
+        backend.setMarkdown(true);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(w.text("jobTitle"), QString("100% #1? ä"));
+        QCOMPARE(backend.transcriptPaths().size(), 1);
+        QCOMPARE(studio.files().size(), 1);
+        url->setProperty("text", "https://youtu.be/abc123");
+        QVERIFY(w.find("transcriptBox")->isVisible() && !start->isEnabled());
+        backend.setTranscript(true);
+
+        // Several are listed at once, by key as well, and the field is out of it.
+        w.picker.files = {two, one, broken};
+        QTest::keyClick(w.window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QCOMPARE(url->property("text").toString(), QString());
+        QCOMPARE(w.text("listTitle"), QString("Chosen files"));
+        QCOMPARE(w.text("startButton"), QString("Start 1 file")); // one is there, one is broken
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{0});
+        QCOMPARE(w.find("folder")->property("text").toString(), shortPath(studio.out));
+        QTest::keyClick(w.window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QCOMPARE(backend.list()->total(), 3);
+        studio.transcriber.wait = true;
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(backend.stage(), QString("Transcribing"));
+        // Nothing gets in between.
+        bool hinted = false;
+        QCOMPARE(w.drop({QUrl::fromLocalFile(one)}, &hinted), Qt::IgnoreAction);
+        QVERIFY(!hinted && url->property("text").toString().isEmpty());
+        studio.transcriber.wait = false;
+        QTRY_COMPARE(backend.stage(), QString("Done"));
+        QCOMPARE(studio.files().size(), 2);
+
+        // Dropped ones are never moved, whatever the file manager proposes.
+        QCOMPARE(w.drop({QUrl::fromLocalFile(one)}, &hinted), Qt::CopyAction);
+        QVERIFY(hinted && !w.find("dropHint")->isVisible());
+        QCOMPARE(url->property("text").toString(), shortPath(one));
+        QCOMPARE(w.text("startButton"), QString("Start"));
+        QCOMPARE(w.drop({QUrl("https://youtu.be/abc123")}), Qt::CopyAction);
+        QCOMPARE(url->property("text").toString(), QString("https://youtu.be/abc123"));
+        QCOMPARE(w.drop({}), Qt::IgnoreAction);
+
+        // A folder is a list with a name, and gets a folder of its own.
+        QCOMPARE(w.drop({QUrl::fromLocalFile(studio.dir.filePath("own"))}), Qt::CopyAction);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QCOMPARE(w.text("listTitle"), QString("own"));
+        QCOMPARE(w.text("startButton"), QString("Start 2 files"));
+        QVERIFY(w.text("folder").contains("/own ["));
+        backend.setLogin("nobody"); // is of no matter here
+        w.click(start);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(w.text("summary"), QString("2 saved"));
+        QVERIFY(w.find("openButton")->isVisible());
+        QVERIFY(QFile::exists(one) && QFile::exists(two));
+        QCOMPARE(studio.calls(), 0);
+
+        // Files copied in a file manager and pasted.
+        QGuiApplication::clipboard()->setText(one + '\n' + two);
+        url->setProperty("text", "");
+        url->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_V, Qt::ControlModifier);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QCOMPARE(backend.list()->total(), 2);
+        QCOMPARE(url->property("text").toString(), QString());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 };
 

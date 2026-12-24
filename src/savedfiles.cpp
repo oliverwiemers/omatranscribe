@@ -8,6 +8,7 @@
 #include <QSet>
 #include <algorithm>
 
+#include "localfiles.h"
 #include "speakernames.h"
 
 namespace {
@@ -102,7 +103,8 @@ bool SavedFiles::hasMedia(const QString &id, const JobOptions &options) const {
     });
 }
 
-JobOptions SavedFiles::missing(const JobOptions &options, const ListedVideo &video) const {
+JobOptions SavedFiles::missing(const JobOptions &wanted, const ListedVideo &video) const {
+    const JobOptions options = isLocal(video.url) ? wanted.forFile() : wanted;
     const QString id = idOf(video);
     JobOptions left = options;
     if (options.transcript) {
@@ -169,7 +171,7 @@ QString SavedFiles::index(const Collection &collection, const QString &previous)
     QString out = "---\ntitle: " + quoted(collection.title) + '\n';
     if (!collection.channel.isEmpty() && collection.channel != collection.title)
         out += "channel: " + quoted(collection.channel) + '\n';
-    out += "url: " + quoted(collection.url) + "\ntranscripts: " + QString::number(lines.size())
+    out += (isLocal(collection.url) ? "folder: " + quoted(shortPath(collection.url)) : "url: " + quoted(collection.url)) + "\ntranscripts: " + QString::number(lines.size())
         + "\n---\n\n<!-- Omatranscribe writes this list anew each time. -->\n\n";
     static const QRegularExpression markup("([\\\\\\[\\]*_`<])");
     for (Line &line : lines) {

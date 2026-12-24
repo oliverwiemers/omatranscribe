@@ -73,6 +73,7 @@ signals:
 private:
     struct Entry {
         QString title, note;
+        QString folder; // of a file, inside the one that is listed
         qint64 durationMs = 0;
         int section = 0;
         int speakers = 0; // in its transcript

@@ -21,12 +21,17 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool done: backend.stage === "Done"
     // The link leads to several videos, and these are the ones to choose from.
-    readonly property bool listShown: backend.listUrl !== "" && (backend.list.total > 0 || backend.stage === "Listing")
+    readonly property bool listShown: backend.listed && (backend.list.total > 0 || backend.stage === "Listing")
     // Then the choices are made, and the list needs their place.
     readonly property bool working: backend.running && backend.listProgress.count > 0
     // The list below is still that of the link above it.
-    readonly property bool listed: backend.listUrl !== "" && backend.list.total > 0
+    readonly property bool listed: backend.listed && backend.list.total > 0
                                    && backend.isListed(urlField.text, playlistBox.visible && playlistBox.checked)
+    // It is about the user's own files. All there is to get of those is a
+    // transcript, whatever is chosen for links.
+    readonly property bool local: backend.isLocal(urlField.text) || (backend.listOfFiles && urlField.text.trim() === "")
+    readonly property bool transcript: win.local || backend.transcript
+    readonly property bool canStart: win.local ? backend.markdown || backend.text || backend.subtitles : backend.canStart
     // A short word on what just happened, gone after a moment.
     property string notice: ""
     property bool leaving: false
@@ -58,8 +63,10 @@ ApplicationWindow {
         return ""
     }
     function resultText() {
-        if (!backend.canStart)
-            return backend.transcript ? qsTr("Pick at least one format for the transcript.") : qsTr("Pick at least one.")
+        if (!win.canStart)
+            return win.transcript ? qsTr("Pick at least one format for the transcript.") : qsTr("Pick at least one.")
+        if (win.local)
+            return qsTr("Saves only the transcript. Your own files stay as they are.")
         if (backend.transcript && backend.video)
             return qsTr("Saves the video with sound and the transcript.")
         if (backend.transcript)
@@ -134,13 +141,14 @@ ApplicationWindow {
     // The link field has the keyboard most of the time, so nothing here is a
     // bare letter.
     Shortcut { sequence: "Ctrl+Return"; onActivated: win.start() }
-    Shortcut { sequence: "Ctrl+1"; enabled: !backend.running; onActivated: backend.transcript = !backend.transcript }
-    Shortcut { sequence: "Ctrl+2"; enabled: !backend.running; onActivated: backend.audio = !backend.audio }
-    Shortcut { sequence: "Ctrl+3"; enabled: !backend.running; onActivated: backend.video = !backend.video }
+    Shortcut { sequence: "Ctrl+1"; enabled: !backend.running && !win.local; onActivated: backend.transcript = !backend.transcript }
+    Shortcut { sequence: "Ctrl+2"; enabled: !backend.running && !win.local; onActivated: backend.audio = !backend.audio }
+    Shortcut { sequence: "Ctrl+3"; enabled: !backend.running && !win.local; onActivated: backend.video = !backend.video }
     Shortcut { sequence: "Ctrl+D"; enabled: !backend.running; onActivated: backend.chooseFolder() }
+    Shortcut { sequence: "Ctrl+L"; enabled: !backend.running; onActivated: backend.chooseFiles() }
     Shortcut {
         sequence: "Ctrl+B"
-        enabled: !backend.running
+        enabled: !backend.running && !win.local
         onActivated: {
             loginChoice.forceActiveFocus()
             loginChoice.popup.open()
@@ -171,10 +179,14 @@ ApplicationWindow {
     Timer { id: noticeTimer; interval: 4000; onTriggered: win.notice = "" }
     Connections {
         target: backend
+        function onTaken(link) {
+            urlField.text = link
+            urlField.forceActiveFocus()
+        }
         function onCopied() { win.notice = qsTr("Copied"); noticeTimer.restart() }
         function onNamed() { win.notice = qsTr("Saved in the transcript"); noticeTimer.restart() }
         function onNamedInAll(count) {
-            win.notice = count > 0 ? qsTr("Named in %Ln more videos", "", count) : qsTr("No other video has an unnamed main voice")
+            win.notice = count > 0 ? qsTr("Named in %Ln more transcripts", "", count) : qsTr("No other transcript has an unnamed main voice")
             noticeTimer.restart()
         }
         function onProblem(message) { win.notice = message; noticeTimer.restart() }
@@ -307,8 +319,7 @@ ApplicationWindow {
                     id: urlField
                     objectName: "urlField"
                     Layout.fillWidth: true
-                    placeholderText: qsTr("Link to a video, playlist or channel")
-                    text: initialUrl
+                    placeholderText: backend.isLocal(text) ? qsTr("Your own file or folder") : qsTr("Link to a video, playlist or channel")
                     focus: true
                     enabled: !backend.running
                     selectByMouse: true
@@ -323,7 +334,7 @@ ApplicationWindow {
                     objectName: "loginChoice"
                     Layout.preferredWidth: 180
                     Layout.preferredHeight: urlField.height
-                    visible: !win.working
+                    visible: !win.working && !win.local
                     enabled: !backend.running
                     model: [qsTr("Without a login"), ...backend.logins.map(login => login.label)]
                     currentIndex: backend.logins.findIndex(login => login.key === backend.login) + 1
@@ -341,11 +352,31 @@ ApplicationWindow {
             Label {
                 objectName: "loginNote"
                 Layout.fillWidth: true
-                visible: text !== "" && !win.working
+                visible: text !== "" && !win.working && !win.local
                 text: win.loginNote()
                 textFormat: Text.PlainText
                 color: backend.loginState === "Bad" ? theme.failureText : theme.quietText
                 wrapMode: Text.Wrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: !win.working && (!win.listShown || win.local)
+                enabled: !backend.running
+
+                Label {
+                    objectName: "filesHint"
+                    Layout.fillWidth: true
+                    text: qsTr("Or drop your own files here")
+                    color: theme.quietText
+                    elide: Text.ElideRight
+                }
+                PlainButton {
+                    objectName: "filesButton"
+                    text: qsTr("Choose files…")
+                    onClicked: backend.chooseFiles()
+                }
             }
 
             // A link copied while watching a playlist means either.
@@ -363,6 +394,7 @@ ApplicationWindow {
                 Layout.leftMargin: -8
                 // The widest row, which would push the others out of a narrow window.
                 spacing: win.width < 600 ? 8 : 20
+                visible: !win.local
                 enabled: !backend.running
 
                 CheckBox {
@@ -407,7 +439,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 columnSpacing: 12
                 rowSpacing: 4
-                visible: backend.transcript && !win.working
+                visible: win.transcript && !win.working
                 readonly property bool narrow: width < 500
                 columns: narrow ? 2 : 3
                 enabled: !backend.running
@@ -459,7 +491,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.leftMargin: -8
                 spacing: 20
-                visible: backend.transcript && !win.working
+                visible: win.transcript && !win.working
                 enabled: !backend.running
 
                 CheckBox {
@@ -494,7 +526,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
-                visible: !win.working && (backend.video || (backend.audio && (!backend.transcript || backend.keepAudio)))
+                visible: !win.working && !win.local && (backend.video || (backend.audio && (!backend.transcript || backend.keepAudio)))
                 enabled: !backend.running
 
                 Choice {
@@ -544,9 +576,11 @@ ApplicationWindow {
                 AccentButton {
                     id: startButton
                     objectName: "startButton"
-                    text: win.listed ? qsTr("Start %Ln videos", "", backend.list.ticked) : qsTr("Start")
+                    text: !win.listed ? qsTr("Start")
+                          : win.local ? qsTr("Start %Ln files", "", backend.list.ticked)
+                                      : qsTr("Start %Ln videos", "", backend.list.ticked)
                     visible: !backend.running
-                    enabled: backend.canStart && urlField.text.trim() !== "" && (!win.listed || backend.list.ticked > 0)
+                    enabled: win.canStart && (win.listed ? backend.list.ticked > 0 : urlField.text.trim() !== "")
                     onClicked: win.start()
                 }
                 PlainButton {
@@ -591,7 +625,7 @@ ApplicationWindow {
                         Label {
                             objectName: "totalText"
                             Layout.fillWidth: true
-                            text: qsTr("Video %1 of %2").arg(win.number(backend.listProgress.position + 1)).arg(win.number(backend.listProgress.count))
+                            text: (win.local ? qsTr("File %1 of %2") : qsTr("Video %1 of %2")).arg(win.number(backend.listProgress.position + 1)).arg(win.number(backend.listProgress.count))
                                   + (backend.listProgress.failed > 0 ? " · " + qsTr("%Ln didn't work", "", backend.listProgress.failed) : "")
                             elide: Text.ElideRight
                         }
@@ -749,7 +783,7 @@ ApplicationWindow {
                             elide: Text.ElideRight
                         }
                         Label {
-                            text: qsTr("%Ln videos", "", backend.list.total)
+                            text: backend.listOfFiles ? qsTr("%Ln files", "", backend.list.total) : qsTr("%Ln videos", "", backend.list.total)
                             color: theme.quietText
                         }
                         PlainButton {
@@ -825,7 +859,7 @@ ApplicationWindow {
                             model: [qsTr("Finished: in place"), qsTr("Finished: at the end"), qsTr("Finished: hidden")]
                             currentIndex: backend.list.finished
                             onActivated: index => backend.list.finished = index
-                            Accessible.name: qsTr("Finished videos")
+                            Accessible.name: qsTr("What is finished")
                         }
                         Choice {
                             objectName: "tickChoice"
@@ -869,7 +903,7 @@ ApplicationWindow {
                             objectName: "noVideos"
                             anchors.fill: parent
                             visible: videos.count === 0 && backend.list.total > 0
-                            text: backend.list.filter ? qsTr("No video goes by that title.") : qsTr("All of these videos are finished.")
+                            text: backend.list.filter ? qsTr("Nothing goes by that title.") : qsTr("All of these are finished.")
                             color: theme.quietText
                             wrapMode: Text.Wrap
                             horizontalAlignment: Text.AlignHCenter
@@ -1014,6 +1048,46 @@ ApplicationWindow {
         }
     }
 
+    // Takes files and folders from a file manager, and links from a browser.
+    DropArea {
+        id: dropArea
+        objectName: "dropArea"
+        anchors.fill: parent
+        enabled: !backend.running
+        // Never as a move, which some file managers follow up by deleting.
+        onEntered: drag => {
+            if (drag.hasUrls)
+                drag.accept(Qt.CopyAction)
+            else
+                drag.accepted = false
+        }
+        onDropped: drop => {
+            drop.accept(Qt.CopyAction)
+            backend.take(drop.urls.map(url => String(url)))
+        }
+
+        Rectangle {
+            objectName: "dropHint"
+            anchors.fill: parent
+            anchors.margins: 12
+            visible: dropArea.containsDrag
+            color: Qt.alpha(theme.background, 0.92)
+            border.color: theme.accent
+            border.width: 2
+            radius: Math.min(12, theme.radius)
+
+            Label {
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 48)
+                text: qsTr("Drop files, a folder or a link")
+                font.pixelSize: 18
+                color: theme.accentText
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
     // Over the rest, because a list can be longer than the window.
     Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
@@ -1121,7 +1195,7 @@ ApplicationWindow {
             if (backend.voices.length > 0) {
                 open()
             } else {
-                win.notice = qsTr("This video has no transcript with several speakers.")
+                win.notice = qsTr("There is no transcript with several speakers.")
                 noticeTimer.restart()
             }
         }
@@ -1167,7 +1241,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     visible: nameInAllButton.visible
-                    text: qsTr("%1 may be the main voice of other videos in this list too. The name goes to whoever has none yet and says at least twice as much as any other.").arg(backend.mainName)
+                    text: qsTr("%1 may be the main voice of other transcripts in this list too. The name goes to whoever has none yet and says at least twice as much as any other.").arg(backend.mainName)
                     textFormat: Text.PlainText
                     color: theme.quietText
                     wrapMode: Text.Wrap
@@ -1178,7 +1252,7 @@ ApplicationWindow {
                     Layout.leftMargin: -12
                     visible: backend.mainName !== ""
                     enabled: !backend.namingAll
-                    text: backend.namingAll ? qsTr("Naming") : qsTr("Name %1 in all finished videos").arg(backend.mainName.replace(/&/g, "&&"))
+                    text: backend.namingAll ? qsTr("Naming") : qsTr("Name %1 in all finished transcripts").arg(backend.mainName.replace(/&/g, "&&"))
                     onClicked: backend.nameInAll()
                 }
                 RowLayout {
@@ -1301,6 +1375,7 @@ ApplicationWindow {
                 model: [
                     { keys: "Enter", action: qsTr("Start") },
                     { keys: "Esc", action: qsTr("Stop") },
+                    { keys: "Ctrl+L", action: qsTr("Choose files of your own") },
                     { keys: "Ctrl+1", action: qsTr("Transcript on or off") },
                     { keys: "Ctrl+2", action: qsTr("Audio on or off") },
                     { keys: "Ctrl+3", action: qsTr("Video on or off") },
@@ -1309,8 +1384,8 @@ ApplicationWindow {
                     { keys: "Ctrl+M", action: qsTr("Speech models") },
                     { keys: "Ctrl+F", action: qsTr("Filter the list") },
                     { keys: "Ctrl+R", action: qsTr("Reload the list") },
-                    { keys: "Ctrl+N", action: qsTr("Name the speakers of the video chosen in the list") },
-                    { keys: "Space", action: qsTr("Tick a video in the list") },
+                    { keys: "Ctrl+N", action: qsTr("Name the speakers of the entry chosen in the list") },
+                    { keys: "Space", action: qsTr("Tick an entry in the list") },
                     { keys: "Ctrl+O", action: qsTr("Open transcript") },
                     { keys: "Ctrl+Shift+C", action: qsTr("Copy transcript") },
                     { keys: "Ctrl+Shift+O", action: qsTr("Open folder") },

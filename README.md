@@ -2,7 +2,7 @@
 
 # Omatranscribe
 
-Paste the link of a video, a playlist or a channel and get what is said in it as text, made on your own machine. Built for [Omarchy](https://omarchy.org), and for handing transcripts to language models and agents.
+Paste the link of a video, a playlist or a channel, or drop files of your own, and get what is said in them as text, made on your own machine. Built for [Omarchy](https://omarchy.org), and for handing transcripts to language models and agents.
 
 ![A finished transcript in Omatranscribe](docs/screenshot.png)
 
@@ -10,6 +10,7 @@ Paste the link of a video, a playlist or a channel and get what is said in it as
 
 - **Transcript, audio, video**, in any combination. A transcript needs the sound, so asking for one ticks the audio too.
 - **Playlists and channels.** Pick the videos from a list, by section, by title or the newest few, and they are done one after the other. They get a folder of their own with an `index.md` that links every transcript, which is what to hand to an agent. While it runs, the window shows how far the list is and about how long the rest takes, and the finished videos can stay in place, go to the end or be hidden.
+- **Your own files.** Drop audio and video files or whole folders into the window, choose them, or name them on the command line. Anything ffmpeg can read will do, and it is only read.
 - **Local.** The speech models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) on the GPU over Vulkan, or on the CPU without one: Whisper large-v3-turbo, the most complete, or Parakeet Ultra, twice as fast for 25 European languages.
 - **Who says what.** Up to eight voices are told apart. Name them in the window or from the command line, and give two the same name to make them one. The names go straight into the files, whatever else you changed there. On a channel, the name of its main voice can go into all of its transcripts at once.
 - **Made for language models.** Markdown with the video's details as front matter, its chapters as headings, and one timestamp per turn or paragraph instead of one per line. Plain text and SRT subtitles too, and timestamps can be left out.
@@ -17,7 +18,7 @@ Paste the link of a video, a playlist or a channel and get what is said in it as
 - **Nothing replaced, nothing done twice.** Files that are already there are used again. A list skips the videos it has, so starting it again goes on where it stopped, or gets what is new on a channel.
 - **Your YouTube login, if you want it.** Pick a browser that is signed in, and the app gets what YouTube shows only to you: private lists like "Watch later", members' videos, and those with an age limit.
 
-Local files are still to come; they are in [the plan](docs/plan.md) (in German).
+How it came to be this way is in [the plan](docs/plan.md) (in German).
 
 ## Command line
 
@@ -31,6 +32,10 @@ omatranscribe list https://www.youtube.com/@CHANNEL --items 1-20
 omatranscribe get https://www.youtube.com/@CHANNEL --items 1-20 --json
 omatranscribe get https://www.youtube.com/playlist?list=ID --all --discard-audio
 omatranscribe get https://youtu.be/ONE https://youtu.be/TWO
+
+omatranscribe get interview.m4a talk.mp4            # files of your own
+omatranscribe list ~/Recordings
+omatranscribe get ~/Recordings --all
 
 omatranscribe browsers                              # which are signed in to YouTube
 omatranscribe list "https://www.youtube.com/playlist?list=WL" --browser firefox
@@ -56,6 +61,16 @@ omatranscribe skill install
 This puts a short [skill](src/skill.md) into `~/.agents/skills`, and links it for Claude Code, so that a coding agent knows by itself how to use all of this. Run it again after an update.
 
 An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`. `--main` names whoever says at least twice as much as any other speaker of a transcript, unless they have a name already.
+
+## Your own files
+
+A file stands wherever a link can: in the field, dropped anywhere on the window, chosen with Ctrl+L, or copied in a file manager and pasted. Several of them, or a folder with those inside it, become a list to pick from.
+
+- The file is never changed, moved or deleted. All there is to save is the transcript, so the choices for audio and video are gone while a file is in the field.
+- Transcripts go to the same folder as all others, not beside the file. A folder gets one of its own there, with an `index.md`.
+- Files are recognized by what is in them: the ten characters in brackets at the end of a transcript's name. One that was renamed or moved isn't transcribed again as part of a list.
+- Chapters, as audiobooks and podcasts have them, become headings. A transcript is named after its file, and `file` in its front matter says where that was.
+- The app doesn't put itself forward to open audio and video files, so what plays them stays what it is.
 
 ## YouTube login
 
@@ -84,14 +99,15 @@ The language comes from the video's details, or is detected. Where those are wro
 | --- | --- |
 | Enter | Start, or load the list |
 | Esc | Stop |
+| Ctrl+L | Choose files of your own |
 | Ctrl+1, Ctrl+2, Ctrl+3 | Transcript, audio, video on or off |
 | Ctrl+B | Use the YouTube login of a browser |
 | Ctrl+D | Change the folder |
 | Ctrl+M | Speech models |
 | Ctrl+F | Filter the list |
 | Ctrl+R | Reload the list |
-| Ctrl+N | Name the speakers of the video chosen in the list |
-| Space | Tick a video in the list |
+| Ctrl+N | Name the speakers of the entry chosen in the list |
+| Space | Tick an entry in the list |
 | Ctrl+O | Open the transcript, or the overview of a list |
 | Ctrl+Shift+C | Copy the transcript |
 | Ctrl+Shift+O | Open the folder |

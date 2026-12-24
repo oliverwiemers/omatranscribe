@@ -1,4 +1,5 @@
-// omatranscribe — downloads a video and transcribes it on this machine.
+// omatranscribe — transcribes videos and recordings on this machine, and downloads
+// those that aren't here yet.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -12,8 +13,9 @@
 
 #include "backend.h"
 #include "cli.h"
+#include "localfiles.h"
 #include "modelstore.h"
-#include "portalfolderpicker.h"
+#include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -45,20 +47,23 @@ int main(int argc, char *argv[]) {
     Theme theme;
     EngineTranscriber transcriber;
     ModelStore models;
-    PortalFolderPicker picker;
+    PortalFilePicker picker;
     Backend backend(&transcriber, &models, &picker);
     if (arguments.value(0) == "open")
         arguments.removeFirst();
+    QStringList sources;
+    for (const QString &argument : std::as_const(arguments))
+        sources << sourceIn(argument);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
-    engine.rootContext()->setContextProperty("initialUrl", normalizedUrl(arguments.value(0)));
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    backend.take(sources);
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

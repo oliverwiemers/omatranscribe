@@ -9,15 +9,16 @@
 
 #include "collection.h"
 #include "job.h"
+#include "localfiles.h"
 #include "queue.h"
 #include "speakernames.h"
 #include "videolist.h"
 
-class FolderPicker;
+class FilePicker;
 class ModelStore;
 
 // What the window shows and does: the choices, and one link at a time, which
-// leads to a video or to a list of them.
+// leads to a video or to a list of them. The user's own files can take its place.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool transcript READ transcript WRITE setTranscript NOTIFY optionsChanged)
@@ -54,9 +55,12 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList warnings READ warnings NOTIFY jobChanged)
     Q_PROPERTY(QStringList transcriptPaths READ transcriptPaths NOTIFY jobChanged)
     Q_PROPERTY(QString mediaPath READ mediaPath NOTIFY jobChanged)
-    // The list a playlist or channel led to; its url is empty when there is none.
+    // The list a playlist or channel led to, or a folder, or several files; and
+    // whether there is one.
     Q_PROPERTY(VideoList *list READ list CONSTANT)
-    Q_PROPERTY(QString listUrl READ listUrl NOTIFY listChanged)
+    Q_PROPERTY(bool listed READ listed NOTIFY listChanged)
+    // It is of the user's own files.
+    Q_PROPERTY(bool listOfFiles READ listOfFiles NOTIFY listChanged)
     Q_PROPERTY(QString listTitle READ listTitle NOTIFY listChanged)
     // Where its videos go, inside the output directory.
     Q_PROPERTY(QString listFolder READ listFolder NOTIFY listChanged)
@@ -79,7 +83,7 @@ class Backend : public QObject {
 
 public:
     // Takes what it is handed as is; the picker may be null.
-    Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *picker, const Job::Tools &tools = {},
+    Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picker, const Job::Tools &tools = {},
             const QString &settingsFile = {}, QObject *parent = nullptr);
 
     bool transcript() const { return m_options.transcript; }
@@ -128,8 +132,9 @@ public:
     QStringList transcriptPaths() const { return listed() ? QStringList() : m_job.transcriptPaths(); }
     QString mediaPath() const { return listed() ? QString() : m_job.mediaPath(); }
     VideoList *list() { return &m_list; }
-    QString listUrl() const { return m_listUrl; }
-    QString listTitle() const { return m_reader.collection().title; }
+    bool listed() const { return !m_listUrl.isEmpty() || !m_listFiles.isEmpty(); }
+    bool listOfFiles() const { return !m_listFiles.isEmpty() || isLocal(m_listUrl); }
+    QString listTitle() const { return m_listFiles.isEmpty() ? m_reader.collection().title : tr("Chosen files"); }
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;
     QVariantList voices() const;
@@ -145,9 +150,16 @@ public:
     Q_INVOKABLE void findLogins();
     // Starts what is ticked if the link's list is already here, or else looks
     // the link up. playlist is for one that isInPlaylist(): all of it is meant.
+    // The list of chosen files goes with an empty link.
     Q_INVOKABLE void start(const QString &link, bool playlist = false);
     Q_INVOKABLE bool isListed(const QString &link, bool playlist) const;
     Q_INVOKABLE static bool isInPlaylist(const QString &link);
+    // Whether that is the path of a file or folder rather than a link.
+    Q_INVOKABLE static bool isLocal(const QString &link);
+    // What was dropped, chosen or opened with the app: one link or file goes
+    // into the link field, and of several files there is a list at once.
+    Q_INVOKABLE void take(const QStringList &sources);
+    Q_INVOKABLE void chooseFiles();
     // Reads the list again, to see what is new.
     Q_INVOKABLE void reload();
     Q_INVOKABLE void cancel();
@@ -169,9 +181,11 @@ public:
     Q_INVOKABLE void openFolder();
     Q_INVOKABLE void copyTranscript();
     // The path with the home folder as "~", for showing.
-    Q_INVOKABLE static QString shortPath(const QString &path);
+    Q_INVOKABLE static QString shortPath(const QString &path) { return ::shortPath(path); }
 
 signals:
+    // This is to go into the link field.
+    void taken(const QString &link);
     void optionsChanged();
     void jobChanged();
     void listChanged();
@@ -186,11 +200,12 @@ signals:
     void problem(const QString &message);
 
 private:
-    bool listed() const { return !m_listUrl.isEmpty(); }
     // Reading the list is the last thing that happened, and it went wrong. There
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
-    void readList(const QString &url);
+    void readList(const QString &url, const QStringList &files = {});
+    // Makes room for another link or list.
+    void forgetList();
     void clearVoices();
     void nameNext();
     void compareList();
@@ -203,7 +218,7 @@ private:
 
     QSettings m_settings;
     ModelStore *m_models;
-    FolderPicker *m_picker;
+    FilePicker *m_picker;
     JobOptions m_options;
     Job m_job;
     Queue m_queue;
@@ -213,6 +228,7 @@ private:
     bool m_loginsSought = false;
     VideoList m_list;
     QString m_listUrl, m_listFolder;
+    QStringList m_listFiles; // chosen, instead of an url
     // The list is for a link that led to a single video too.
     bool m_listOnRequest = false;
     SpeakerNames m_names;

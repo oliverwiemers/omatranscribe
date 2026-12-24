@@ -84,6 +84,6 @@ private:
     // What each takes compared to the others; 0 for one that is there.
     QList<double> m_weights;
     double m_leftWeight = 0, m_doneWeight = 0, m_doneMs = 0;
-    int m_leftVideos = 0;
+    int m_leftVideos = 0; // to be fetched, unlike files
     QTimer m_timer;
 };

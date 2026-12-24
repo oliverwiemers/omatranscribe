@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "localfiles.h"
+
 namespace {
 
 struct Paragraph {
@@ -57,7 +59,7 @@ QString markdown(const VideoInfo &video, const Transcript &transcript, const Tra
     QString out = "---\ntitle: " + quoted(video.title) + '\n';
     if (!video.channel.isEmpty())
         out += "channel: " + quoted(video.channel) + '\n';
-    out += "url: " + quoted(video.url) + '\n';
+    out += (isLocal(video.url) ? "file: " + quoted(shortPath(video.url)) : "url: " + quoted(video.url)) + '\n';
     if (!video.published.isEmpty())
         out += "published: " + video.published + '\n';
     if (video.durationMs > 0)

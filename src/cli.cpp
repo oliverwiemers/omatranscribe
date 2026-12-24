@@ -20,19 +20,22 @@
 
 #include "collection.h"
 #include "job.h"
+#include "localfiles.h"
 #include "modelstore.h"
 #include "queue.h"
 #include "speakernames.h"
 
 namespace {
 
-const char *const kHelp = R"(Omatranscribe downloads a video and turns what is said in it into text, on this machine.
+const char *const kHelp = R"(Omatranscribe turns what is said in a video into text, on this machine. It downloads
+the video from a link, or takes a file of your own.
 
 Usage:
-  omatranscribe [open] [URL]        Open the window, with the link filled in
-  omatranscribe get URL... [options]
+  omatranscribe [open] [URL|FILE]   Open the window, with the link or file filled in
+  omatranscribe get URL|FILE... [options]
                                     Do it here, without a window
-  omatranscribe list URL            Show the videos of a playlist or channel
+  omatranscribe list URL|FOLDER     Show the videos of a playlist or channel, or the
+                                    audio and video files in a folder
   omatranscribe browsers            Show the browsers that are signed in to YouTube
   omatranscribe speakers FILE...    List or name the speakers in transcripts
   omatranscribe models              List, download or remove the speech models
@@ -74,6 +77,15 @@ stop the others. After the first 20 it starts one every 15 seconds at most, or
 YouTube would block it. A link to a channel's /videos, /streams or /shorts
 means only those. A link to a video inside a playlist means that video, or with
 --items or --all the playlist.
+
+Your own files:
+  omatranscribe get interview.m4a talk.mp4
+  omatranscribe list ~/Recordings
+  omatranscribe get ~/Recordings --all
+Anything ffmpeg can read. They are only read, never changed, and the transcripts
+go to --output-dir like all others. A folder is a list like a playlist, with the
+folders inside it. Files are recognized by what is in them, so one that was
+renamed or moved since isn't transcribed again.
 
 With a YouTube login:
   omatranscribe browsers
@@ -184,6 +196,9 @@ QString stageText(const Job &job) {
 
 QJsonValue orNull(const QString &text) { return text.isEmpty() ? QJsonValue() : QJsonValue(text); }
 
+// One's own files have no link, but a path.
+QJsonValue linkOrNull(const QString &url) { return isLocal(url) ? QJsonValue() : orNull(url); }
+
 QJsonObject byEnding(const QStringList &paths) {
     QJsonObject files;
     for (const QString &path : paths)
@@ -205,7 +220,8 @@ QJsonObject resultObject(const Job &job) {
             {"id", orNull(job.video().id)},
             {"title", orNull(job.video().title)},
             {"channel", orNull(job.video().channel)},
-            {"url", orNull(job.video().url)},
+            {"url", linkOrNull(job.video().url)},
+            {"file", orNull(localPath(job.video().url))},
             {"duration_seconds", double(job.video().durationMs) / 1000},
             {"language", orNull(job.language())},
             {"transcripts", byEnding(job.transcriptPaths())},
@@ -259,6 +275,8 @@ QString obstacleText(ListedVideo::Obstacle obstacle) {
         return "Private";
     case ListedVideo::Members:
         return "Members only";
+    case ListedVideo::Silent:
+        return "No sound in it";
     case ListedVideo::None:
         break;
     }
@@ -305,12 +323,16 @@ int get(const QStringList &arguments) {
                        {"compatible", ""}});
     if (!parser.parse(QStringList{"get"} + arguments))
         return mistake(parser.errorText());
-    const QStringList links = parser.positionalArguments();
+    // Files by their full path. What is neither a link nor a file fails later,
+    // without the others.
+    QStringList links;
+    for (const QString &argument : parser.positionalArguments())
+        links << (sourceIn(argument).isEmpty() ? argument : sourceIn(argument));
     if (links.isEmpty())
-        return mistake("get takes a link");
+        return mistake("get takes a link or a file");
     const bool many = parser.isSet("items") || parser.isSet("all");
     if (many && links.size() > 1)
-        return mistake("--items and --all take one playlist or channel");
+        return mistake("--items and --all take one playlist, channel or folder");
     Items items;
     if (many && !items.read(parser.isSet("items") ? parser.value("items") : "1-"))
         return mistake("--items takes numbers like 1-10,15");
@@ -345,6 +367,8 @@ int get(const QStringList &arguments) {
         return mistake("--max-resolution takes a number like 1080, or best");
     if (!options.wantsAnything())
         return mistake("--no-transcript needs --audio or --video");
+    if (!options.transcript && std::any_of(links.begin(), links.end(), isLocal))
+        return mistake("a transcript is all there is to get of your own files, so leave out --no-transcript");
     if (const QString problem = readLogin(parser, &options.login); !problem.isEmpty())
         return mistake(problem);
     if (many || links.size() > 1)
@@ -410,7 +434,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
                                      {"error", orNull(failure)},
                                      {"title", orNull(collection.title)},
                                      {"channel", orNull(collection.channel)},
-                                     {"url", orNull(collection.url)},
+                                     {"url", linkOrNull(collection.url)},
                                      {"folder", many ? orNull(queue.folder()) : QJsonValue()},
                                      {"index", orNull(queue.indexPath())},
                                      {"videos", results}};
@@ -431,7 +455,8 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     const auto entry = [&](int place, const char *status, const QString &error = {}) {
         const ListedVideo &video = collection.videos[place];
         return QJsonObject{{"status", status},      {"ok", error.isEmpty()},       {"error", orNull(error)},
-                           {"id", orNull(video.id)}, {"title", orNull(video.title)}, {"url", video.url}};
+                           {"id", orNull(video.id)}, {"title", orNull(video.title)}, {"url", linkOrNull(video.url)},
+                           {"file", orNull(localPath(video.url))}};
     };
 
     const auto begin = [&] {
@@ -485,11 +510,11 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         const bool ok = job.stage() == Job::Done;
         QJsonObject result = resultObject(job);
         const QJsonObject listed = entry(place, ok ? "saved" : "failed");
-        for (const char *key : {"status", "id", "title", "url"})
+        for (const char *key : {"status", "id", "title", "url", "file"})
             if (result.value(QLatin1String(key)).isUndefined() || result.value(QLatin1String(key)).isNull())
                 result.insert(QLatin1String(key), listed.value(QLatin1String(key)));
         results << result;
-        const QString title = result.value("title").toString(result.value("url").toString());
+        const QString title = result.value("title").toString(collection.videos[place].url);
         for (const QString &warning : job.warnings())
             line.note("Note: " + title + ": " + warning);
         wantedLogin = wantedLogin || job.wantsLogin();
@@ -506,17 +531,17 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
 
     QMetaObject::invokeMethod(&job, [&] {
         if (links.size() == 1) {
-            const QString url = normalizedUrl(links.constFirst());
-            return url.isEmpty() ? finish("That isn't a link.") : reader.start(url, options.login, items.most());
+            const QString url = sourceIn(links.constFirst());
+            return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : reader.start(url, options.login, items.most());
         }
         QSet<QString> known;
         collection.sections << QString();
         for (const QString &link : links) {
-            const QString url = normalizedUrl(link), id = youTubeId(url);
+            const QString url = sourceIn(link), id = isLocal(url) ? contentId(url) : youTubeId(url);
             if (const QString key = id.isEmpty() ? link : id; !known.contains(key)) {
                 known << key;
                 // One that isn't a link fails by itself, without the others.
-                collection.videos << ListedVideo{id, {}, url.isEmpty() ? link : url, 0, 0, ListedVideo::None};
+                collection.videos << ListedVideo{id, isLocal(url) ? QFileInfo(url).completeBaseName() : QString(), url.isEmpty() ? link : url, 0, 0, ListedVideo::None};
             }
         }
         begin();
@@ -529,9 +554,9 @@ int list(const QStringList &arguments) {
     parser.addOptions({{"items", "", "list", "1-"}, {"browser", "", "name"}, {"json", ""}});
     if (!parser.parse(QStringList{"list"} + arguments))
         return mistake(parser.errorText());
-    const QString url = normalizedUrl(parser.positionalArguments().value(0));
+    const QString url = sourceIn(parser.positionalArguments().value(0));
     if (parser.positionalArguments().size() != 1 || url.isEmpty())
-        return mistake("list takes one link");
+        return mistake("list takes one link or folder");
     Items items;
     if (!items.read(parser.value("items")))
         return mistake("--items takes numbers like 1-10,15");
@@ -558,7 +583,8 @@ int list(const QStringList &arguments) {
                 videos << QJsonObject{{"number", number},
                                       {"id", video.id},
                                       {"title", orNull(video.title)},
-                                      {"url", video.url},
+                                      {"url", linkOrNull(video.url)},
+                                      {"file", orNull(localPath(video.url))},
                                       {"duration_seconds", video.durationMs > 0 ? QJsonValue(double(video.durationMs) / 1000) : QJsonValue()},
                                       {"section", orNull(collection.sections.value(video.section))},
                                       {"unavailable", video.canGet(bool(login)) ? QJsonValue() : orNull(obstacle)},
@@ -578,7 +604,7 @@ int list(const QStringList &arguments) {
                                                                       {"id", orNull(collection.id)},
                                                                       {"title", orNull(collection.title)},
                                                                       {"channel", orNull(collection.channel)},
-                                                                      {"url", orNull(collection.url)},
+                                                                      {"url", linkOrNull(collection.url)},
                                                                       {"videos", videos}}).toJson()));
         if (!failure.isEmpty())
             print(stderr, (reader.stopped() ? "" : "Failed: ") + failure + (reader.wantsLogin() ? kLoginHint : "") + '\n');
@@ -780,7 +806,7 @@ bool isCommandLine(const QStringList &arguments) {
     static const QStringList commands{"get", "list", "browsers", "speakers", "models", "skill", "help", "--help", "-h", "--version", "-v"};
     // An unknown word is a mistake to report, not a window to open.
     return !arguments.isEmpty()
-        && (commands.contains(arguments[0]) || (arguments[0] != "open" && normalizedUrl(arguments[0]).isEmpty()));
+        && (commands.contains(arguments[0]) || (arguments[0] != "open" && sourceIn(arguments[0]).isEmpty()));
 }
 
 int runCommandLine(int argc, char *argv[]) {

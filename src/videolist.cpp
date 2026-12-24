@@ -1,7 +1,10 @@
 #include "videolist.h"
 
+#include <QDir>
+#include <QFileInfo>
 #include <algorithm>
 
+#include "localfiles.h"
 #include "savedfiles.h"
 
 QVariant VideoList::data(const QModelIndex &index, int role) const {
@@ -21,7 +24,7 @@ QVariant VideoList::data(const QModelIndex &index, int role) const {
     case StateRole:
         return entry.state;
     case NoteRole:
-        return entry.note;
+        return entry.note.isEmpty() ? entry.folder : entry.note;
     case SpeakersRole:
         return entry.speakers;
     }
@@ -129,6 +132,8 @@ QString VideoList::noteOn(ListedVideo::Obstacle obstacle) {
         return tr("Private");
     case ListedVideo::Members:
         return tr("Members only");
+    case ListedVideo::Silent:
+        return tr("No sound in it");
     }
     return {};
 }
@@ -143,6 +148,9 @@ void VideoList::grow(const Collection &collection) {
         entry.durationMs = video.durationMs;
         entry.section = video.section;
         entry.note = noteOn(video.obstacle);
+        // Each "CD 2" has its own "01.mp3".
+        if (isLocal(collection.url) && QFileInfo(video.url).path() != collection.url)
+            entry.folder = QDir(collection.url).relativeFilePath(QFileInfo(video.url).path());
         if (video.obstacle != ListedVideo::None)
             entry.state = Unavailable;
         // Someone who wants a channel hardly means its hundreds of Shorts, but

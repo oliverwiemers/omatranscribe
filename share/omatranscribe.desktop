@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Omatranscribe
-Comment=Download videos and transcribe them on this machine
-Comment[de]=Videos herunterladen und auf diesem Rechner transkribieren
-Exec=omatranscribe open %u
+Comment=Turn videos and recordings into text on this machine
+Comment[de]=Videos und Aufnahmen auf diesem Rechner in Text verwandeln
+Exec=omatranscribe open %U
 Icon=omatranscribe
 Terminal=false
 Categories=AudioVideo;Audio;
-Keywords=YouTube;Video;Transcript;Whisper;Subtitles;Download;
-Keywords[de]=YouTube;Video;Transkript;Whisper;Untertitel;Herunterladen;
+Keywords=YouTube;Video;Audio;Recording;Transcript;Whisper;Subtitles;Download;
+Keywords[de]=YouTube;Video;Audio;Aufnahme;Transkript;Whisper;Untertitel;Herunterladen;
 StartupWMClass=omatranscribe
