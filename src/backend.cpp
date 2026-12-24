@@ -15,6 +15,7 @@
 
 #include "folderpicker.h"
 #include "modelstore.h"
+#include "savedfiles.h"
 
 Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *picker, const Job::Tools &tools,
                  const QString &settingsFile, QObject *parent)
@@ -23,7 +24,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
                      ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omatranscribe/settings.ini"
                      : settingsFile,
                  QSettings::IniFormat),
-      m_models(models), m_picker(picker), m_job(transcriber, models, tools) {
+      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp) {
     // How someone likes their files is remembered. What to make of a link isn't:
     // every start offers a transcript.
     m_options.outputDirectory = m_settings.value("outputDirectory", JobOptions::defaultOutputDirectory()).toString();
@@ -37,6 +38,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
     m_options.compatible = m_settings.value("compatible", m_options.compatible).toBool();
 
     connect(this, &Backend::optionsChanged, this, &Backend::modelsChanged);
+    connect(this, &Backend::optionsChanged, this, &Backend::compareList);
     connect(m_models, &ModelStore::changed, this, &Backend::modelsChanged);
     connect(m_models, &ModelStore::progressed, this, &Backend::modelProgressChanged);
     connect(m_models, &ModelStore::failed, this, [this](const QString &reason) {
@@ -46,11 +48,44 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
     });
     connect(&m_job, &Job::changed, this, &Backend::jobChanged);
     connect(&m_job, &Job::ended, this, [this] {
+        // One of a list; the queue tells about those.
+        if (listed())
+            return;
+        if (m_job.isCollection())
+            return readList(m_job.options().url);
         m_names = SpeakerNames(m_job.transcriptPaths(), m_job.speakerNames());
         m_voices = summarizeSpeakers(m_job.transcript());
         emit voicesChanged();
-        announce();
+        ended();
+    });
+
+    connect(&m_reader, &CollectionReader::grew, this, [this] {
+        const bool first = m_list.total() == 0;
+        m_list.grow(m_reader.collection());
+        if (first)
+            emit listChanged();
+    });
+    connect(&m_reader, &CollectionReader::ended, this, [this] {
+        compareList();
+        emit jobChanged();
         m_keepRunning.reset();
+    });
+
+    connect(&m_queue, &Queue::changed, this, &Backend::jobChanged);
+    connect(&m_queue, &Queue::started, this, [this](int place) { m_list.setState(place, VideoList::Working); });
+    connect(&m_queue, &Queue::skippedOne, this, [this](int place) { m_list.setState(place, VideoList::There); });
+    connect(&m_queue, &Queue::finishedOne, this, [this](int place) {
+        m_list.setTitle(place, m_job.video().title);
+        if (m_job.stage() == Job::Done)
+            m_list.setState(place, VideoList::There, m_job.warnings().join(' '));
+        else
+            m_list.setState(place, VideoList::Failed, m_job.failure());
+    });
+    connect(&m_queue, &Queue::ended, this, [this] {
+        // The one it was stopped at.
+        if (m_queue.state() == Queue::Cancelled && m_list.currentRow() >= 0)
+            m_list.setState(m_list.placeOf(m_list.currentRow()), VideoList::Open);
+        ended();
     });
     if (m_picker) {
         connect(m_picker, &FolderPicker::chosen, this, [this](const QString &folder) {
@@ -103,7 +138,53 @@ void Backend::setFormat(TranscriptFormat format, bool on) {
 }
 
 QString Backend::stage() const {
+    if (listed()) {
+        if (m_reader.running())
+            return "Listing";
+        if (!m_reader.failure().isEmpty())
+            return m_reader.stopped() ? "Cancelled" : "Failed";
+        switch (m_queue.state()) {
+        case Queue::Idle:
+            return "Listed";
+        case Queue::Working:
+            break;
+        case Queue::Pausing:
+            return "Pausing";
+        case Queue::Done:
+            return "Done";
+        case Queue::Failed:
+            return "Failed";
+        case Queue::Cancelled:
+            return "Cancelled";
+        }
+    }
     return QString::fromLatin1(QMetaEnum::fromType<Job::Stage>().valueToKey(m_job.stage()));
+}
+
+QString Backend::title() const {
+    if (!listed())
+        return m_job.video().title;
+    if (!m_queue.running())
+        return listTitle();
+    const ListedVideo video = m_queue.collection().videos.value(m_queue.place());
+    return m_job.running() && !m_job.video().title.isEmpty() ? m_job.video().title
+        : video.title.isEmpty()                               ? video.url
+                                                              : video.title;
+}
+
+QString Backend::failure() const {
+    if (!listed())
+        return m_job.failure();
+    return m_reader.failure().isEmpty() ? m_queue.failure() : m_reader.failure();
+}
+
+QVariantMap Backend::listProgress() const {
+    return {{"position", m_queue.position()},
+            {"count", listed() ? m_queue.count() : 0},
+            {"saved", m_queue.saved()},
+            {"skipped", m_queue.skipped()},
+            {"failed", m_queue.failed()},
+            {"index", m_queue.indexPath()}};
 }
 
 QVariantList Backend::voices() const {
@@ -159,16 +240,85 @@ void Backend::removeModel(const QString &key) {
         emit problem(tr("The model couldn't be removed."));
 }
 
-void Backend::start(const QString &url) {
+bool Backend::isInPlaylist(const QString &link) { return ::isInPlaylist(normalizedUrl(link)); }
+
+bool Backend::isListed(const QString &link, bool playlist) const {
+    return listed() && m_list.total() > 0 && normalizedUrl(link) == m_listUrl && (playlist || !m_listOnRequest);
+}
+
+void Backend::start(const QString &link, bool playlist) {
     if (running())
         return;
-    m_keepRunning = std::make_unique<QEventLoopLocker>();
-    JobOptions options = m_options;
-    options.url = url;
     m_names = {};
     m_voices.clear();
     emit voicesChanged();
+    if (isListed(link, playlist)) {
+        if (m_list.ticked() == 0)
+            return;
+        m_keepRunning = std::make_unique<QEventLoopLocker>();
+        return m_queue.start(m_options, m_reader.collection(), m_list.tickedPlaces());
+    }
+    m_keepRunning = std::make_unique<QEventLoopLocker>();
+    m_listUrl.clear();
+    m_listFolder.clear();
+    m_list.clear();
+    m_listOnRequest = playlist && isInPlaylist(link);
+    m_queue.reset();
+    emit listChanged();
+    if (m_listOnRequest)
+        return readList(normalizedUrl(link));
+    JobOptions options = m_options;
+    options.url = link;
     m_job.start(options);
+}
+
+void Backend::reload() {
+    if (running() || !listed())
+        return;
+    m_keepRunning = std::make_unique<QEventLoopLocker>();
+    m_queue.reset();
+    m_list.clear();
+    readList(m_listUrl);
+}
+
+void Backend::readList(const QString &url) {
+    m_listUrl = url;
+    m_reader.start(m_listUrl);
+    emit listChanged();
+    emit jobChanged();
+}
+
+void Backend::compareList() {
+    if (!listed() || running())
+        return;
+    m_list.compare(m_reader.collection(), m_options);
+    m_listFolder = SavedFiles::folderFor(m_options.outputDirectory, m_reader.collection());
+    emit listChanged();
+}
+
+void Backend::cancel() {
+    if (m_reader.running())
+        m_reader.stop();
+    else if (m_queue.running())
+        m_queue.cancel();
+    else
+        m_job.cancel();
+}
+
+void Backend::openVideo(int row) {
+    const Collection &collection = m_reader.collection();
+    const int place = m_list.placeOf(row);
+    if (place < 0)
+        return;
+    const SavedFiles files(m_listFolder);
+    const ListedVideo &video = collection.videos[place];
+    if (const QString path = files.transcripts(video).value(0, files.media(video)); !path.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+void Backend::ended() {
+    announce();
+    m_keepRunning.reset();
 }
 
 void Backend::chooseFolder() {
@@ -177,12 +327,18 @@ void Backend::chooseFolder() {
 }
 
 void Backend::openTranscript() {
-    if (!transcriptPaths().isEmpty())
-        QDesktopServices::openUrl(QUrl::fromLocalFile(transcriptPaths().constFirst()));
+    // A list's transcripts are all in its index.
+    const QString path = listed() ? m_queue.indexPath() : transcriptPaths().value(0);
+    if (!path.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
 void Backend::openFolder() {
-    const QString folder = m_job.stage() == Job::Done ? m_job.options().outputDirectory : outputDirectory();
+    QString folder = outputDirectory();
+    if (listed())
+        folder = QDir(m_listFolder).exists() ? m_listFolder : folder;
+    else if (m_job.stage() == Job::Done)
+        folder = m_job.options().outputDirectory;
     if (QDir(folder).exists())
         QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
 }
@@ -208,14 +364,19 @@ QString Backend::shortPath(const QString &path) {
 void Backend::announce() {
     const QWindowList windows = QGuiApplication::allWindows();
     const bool seen = std::any_of(windows.begin(), windows.end(), [](QWindow *window) { return window->isActive(); });
-    if (seen || m_job.stage() == Job::Cancelled || QGuiApplication::platformName() == "offscreen")
+    const QString how = stage();
+    if (seen || how == "Cancelled" || QGuiApplication::platformName() == "offscreen")
         return;
-    const bool failed = m_job.stage() == Job::Failed;
+    const bool failed = how == "Failed";
+    const QString folder = listed() ? m_queue.folder() : m_job.options().outputDirectory;
+    QStringList lines{failed ? failure() : tr("Saved to %1").arg(shortPath(folder))};
+    if (listed() && m_queue.failed() > 0)
+        lines.prepend(tr("%n videos didn't work.", "", m_queue.failed()));
     QDBusMessage message = QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                                           "org.freedesktop.Notifications", "Notify");
     message << QString("Omatranscribe") << uint(0) << QString("omatranscribe")
             << (failed ? tr("That didn't work") : title())
-            << (failed ? m_job.failure() : tr("Saved to %1").arg(shortPath(m_job.options().outputDirectory))).toHtmlEscaped()
+            << lines.join('\n').toHtmlEscaped()
             << QStringList() << QVariantMap() << -1;
     QDBusConnection::sessionBus().send(message);
 }

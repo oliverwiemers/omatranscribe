@@ -3,6 +3,7 @@
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -25,12 +26,17 @@
 #include "backend.h"
 #include "cli.h"
 #include "folderpicker.h"
+#include "collection.h"
 #include "job.h"
 #include "modelstore.h"
+#include "queue.h"
 #include "render.h"
+#include "savedfiles.h"
 #include "speakernames.h"
 #include "theme.h"
 #include "translator.h"
+#include "videolist.h"
+#include "ytdlp.h"
 
 namespace {
 
@@ -114,6 +120,36 @@ public:
     QString answer;
 };
 
+// A line of yt-dlp's list: a video of a channel's tab, or of a playlist.
+QByteArray listed(const QString &id, const QString &title, const QJsonObject &changes = {}) {
+    QJsonObject entry{{"_type", "url"},
+                      {"ie_key", "Youtube"},
+                      {"id", id},
+                      {"title", title},
+                      {"duration", 60},
+                      {"webpage_url", "https://www.youtube.com/watch?v=" + id},
+                      {"playlist_id", "PL1"},
+                      {"playlist_title", "Kurs: Teil/1"},
+                      {"playlist_channel", "Der Kanal"},
+                      {"playlist_channel_id", "UC1"},
+                      {"playlist_uploader_id", "@kanal"},
+                      {"playlist_webpage_url", "https://www.youtube.com/playlist?list=PL1"}};
+    for (auto it = changes.begin(); it != changes.end(); ++it)
+        entry[it.key()] = it.value();
+    return QJsonDocument(entry).toJson(QJsonDocument::Compact) + '\n';
+}
+
+QJsonObject onTab(const QString &tab) {
+    return {{"playlist_id", "UC1"}, {"playlist_title", "Der Kanal - " + tab}, {"playlist_webpage_url", "https://www.youtube.com/@kanal/" + tab}};
+}
+
+Collection course(const QStringList &ids) {
+    Collection collection;
+    for (const QString &id : ids)
+        collection.add(listed(id, "Video " + id));
+    return collection;
+}
+
 const VideoInfo kTalk{"x", "Say \"hi\": a talk", "Kanal", "https://e.org/x", "2026-12-01", "de", 3723000, 0,
                       {{0, "Start"}, {10000, "Nobody speaks"}, {20000, "End"}}};
 
@@ -178,6 +214,18 @@ struct Studio {
     int calls() const { return lines(dir.filePath("bin/calls")); }
     QString saved(const QString &ending) const { return out + "/Ein 100% gutes Gespräch [abc123]" + ending; }
     QStringList files() const { return QDir(out).entryList(QDir::Files, QDir::Name); }
+
+    // Makes the link one to a playlist of these.
+    void list(const QStringList &ids) {
+        QByteArray lines;
+        for (const QString &id : ids)
+            lines += listed(id, "Video " + id);
+        touch("list.jsonl", lines);
+    }
+    QString folder() const { return out + "/Kurs - Teil - 1 [PL1]"; }
+    bool has(const QString &id, const QString &ending) const {
+        return QFile::exists(folder() + "/Ein 100% gutes Gespräch [" + id + ']' + ending);
+    }
 
     JobOptions options() const {
         JobOptions options;
@@ -337,11 +385,13 @@ private slots:
         VideoInfo video;
         video.id = "abc";
         video.title = "../AC/DC: \"Live\"? *Top*";
-        QCOMPARE(fileBaseName(video), QString("AC - DC - Live Top [abc]"));
+        QCOMPARE(fileBaseName(video.title, video.id), QString("AC - DC - Live Top [abc]"));
         video.title = "...";
-        QCOMPARE(fileBaseName(video), QString("[abc]"));
+        QCOMPARE(fileBaseName(video.title, video.id), QString("[abc]"));
+        // Some ids start with a dash, which is part of them.
+        QCOMPARE(fileBaseName("-- .hidden", "-7rurBIgjgw"), QString("hidden [-7rurBIgjgw]"));
         video.title = QString("🎬ä").repeated(200);
-        const QString name = fileBaseName(video);
+        const QString name = fileBaseName(video.title, video.id);
         QVERIFY(name.toUtf8().size() < 200);
         QCOMPARE(QString::fromUtf8(name.toUtf8()), name);
         QVERIFY(!name.contains(QChar::ReplacementCharacter));
@@ -610,9 +660,347 @@ private slots:
     }
 
     void ytDlpErrorsAreReadable() {
-        QCOMPARE(Job::ytDlpError("WARNING: old\nERROR: [youtube] abc_-1: Video unavailable\n"), QString("Video unavailable"));
-        QCOMPARE(Job::ytDlpError("ERROR: Unable to download: timed out"), QString("Unable to download: timed out"));
-        QCOMPARE(Job::ytDlpError("a\nsomething odd\n"), QString("something odd"));
+        QCOMPARE(ytDlpError("WARNING: old\nERROR: [youtube] abc_-1: Video unavailable\n"), QString("Video unavailable"));
+        QCOMPARE(ytDlpError("ERROR: Unable to download: timed out"), QString("Unable to download: timed out"));
+        QCOMPARE(ytDlpError("a\nsomething odd\n"), QString("something odd"));
+    }
+
+    void ytDlpSaysWhenToGiveUp() {
+        QVERIFY(ytDlpIsStuck("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot. Use --cookies"));
+        QVERIFY(ytDlpIsStuck("ERROR: [youtube] x: Unable to download API page: HTTP Error 429: Too Many Requests"));
+        QVERIFY(ytDlpIsStuck("ERROR: [youtube] x: Failed to establish a new connection: [Errno 101] Network is unreachable"));
+        QVERIFY(!ytDlpIsStuck("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
+        QVERIFY(!ytDlpIsStuck("ERROR: [youtube] x: Sign in to confirm your age"));
+        // A warning it got over is none.
+        QVERIFY(!ytDlpIsStuck("WARNING: HTTP Error 429, retrying\nERROR: [youtube] x: Video unavailable"));
+    }
+
+    void linksTellWhatTheyLeadTo() {
+        QCOMPARE(youTubeId("https://www.youtube.com/watch?v=S9K0c4mFcq8&t=3"), QString("S9K0c4mFcq8"));
+        QCOMPARE(youTubeId("https://youtu.be/-7rurBIgjgw?si=x"), QString("-7rurBIgjgw"));
+        QCOMPARE(youTubeId("https://m.youtube.com/shorts/S9K0c4mFcq8"), QString("S9K0c4mFcq8"));
+        // Eleven letters, but the name of a channel.
+        QCOMPARE(youTubeId("https://www.youtube.com/blenderguru"), QString());
+        QCOMPARE(youTubeId("https://example.org/watch?v=S9K0c4mFcq8"), QString());
+
+        QVERIFY(isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8&list=PLav47"));
+        QVERIFY(isInPlaylist("https://youtu.be/S9K0c4mFcq8?list=PLav47"));
+        QVERIFY(!isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8"));
+        QVERIFY(!isInPlaylist("https://www.youtube.com/playlist?list=PLav47")); // nothing but one
+        QVERIFY(!isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8&list=RDS9K0c4mFcq8"));
+        QVERIFY(!isInPlaylist("nonsense"));
+    }
+
+    void collectionReadsAChannel() {
+        Collection channel;
+        QVERIFY(channel.add(listed("a", "Erstes  Video", onTab("videos"))));
+        QVERIFY(!channel.add(listed("a", "Erstes Video", onTab("videos"))));
+        QJsonObject live = onTab("streams"), soon = live, members = live, shorts = onTab("shorts");
+        live["live_status"] = "is_live";
+        soon["live_status"] = "is_upcoming";
+        members["availability"] = "subscriber_only";
+        shorts["duration"] = QJsonValue();
+        QVERIFY(channel.add(listed("b", "Live", live)));
+        QVERIFY(channel.add(listed("c", "Bald", soon)));
+        QVERIFY(channel.add(listed("d", "Mitglieder", members)));
+        QVERIFY(channel.add(listed("e", "Kurz", shorts)));
+        QVERIFY(!channel.add("not json"));
+        // The channel, not its first tab.
+        QCOMPARE(channel.id, QString("@kanal"));
+        QCOMPARE(channel.title, QString("Der Kanal"));
+        QCOMPARE(channel.url, QString("https://www.youtube.com/@kanal"));
+        QCOMPARE(channel.sections, (QStringList{"videos", "streams", "shorts"}));
+        QCOMPARE(channel.videos.size(), 5);
+        QCOMPARE(channel.videos[0].title, QString("Erstes Video"));
+        QCOMPARE(channel.videos[0].durationMs, 60000);
+        QCOMPARE(channel.videos[1].obstacle, ListedVideo::Live);
+        QCOMPARE(channel.videos[2].obstacle, ListedVideo::Upcoming);
+        QCOMPARE(channel.videos[3].obstacle, ListedVideo::Members);
+        QCOMPARE(channel.videos[4].section, 2);
+        QCOMPARE(channel.videos[4].durationMs, 0);
+
+        const Collection playlist = course({"x", "y"});
+        QCOMPARE(playlist.id, QString("PL1"));
+        QCOMPARE(playlist.title, QString("Kurs: Teil/1"));
+        QCOMPARE(playlist.sections.size(), 1);
+        Collection single; // a link to one video lists that
+        QVERIFY(single.add("{\"_type\": \"video\", \"id\": \"x\", \"title\": \"X\", \"webpage_url\": \"https://e.org/x\"}"));
+        QVERIFY(single.id.isEmpty() && single.videos.size() == 1);
+    }
+
+    void savedFilesTellWhatIsMissing() {
+        QTemporaryDir dir;
+        const ListedVideo a{"-a", "Neuer Titel", "https://e.org/a", 0, 0, ListedVideo::None}, b{"b", {}, "https://e.org/b", 0, 0, ListedVideo::None};
+        JobOptions options;
+        const auto missing = [&](const ListedVideo &video) { return SavedFiles(dir.path()).missing(options, video); };
+        QVERIFY(missing(a).transcript && missing(a).wantsAnything());
+
+        // Found by its id, whatever the title was then, and the audio beside it.
+        QVERIFY(write(dir.filePath("Alter [HD] Titel [-a].md"), "text"));
+        QVERIFY(!missing(a).transcript && missing(a).audio && !missing(a).video);
+        QVERIFY(write(dir.filePath("Alter [HD] Titel [-a].opus"), "sound"));
+        QVERIFY(!missing(a).wantsAnything());
+        QVERIFY(missing(b).wantsAnything());
+        // Another format alone needs only that, but all of the job.
+        options.formats |= TranscriptFormat::Subtitles;
+        QVERIFY(missing(a).transcript && missing(a).formats == TranscriptFormats(TranscriptFormat::Subtitles));
+        options.formats = TranscriptFormat::Markdown;
+        // A video without sound isn't one with it.
+        options.video = true;
+        QVERIFY(write(dir.filePath("Alter Titel [-a] (no sound).mkv"), "video"));
+        QVERIFY(!missing(a).transcript && missing(a).video && missing(a).audio);
+        QVERIFY(write(dir.filePath("Alter Titel [-a] (720p).mkv"), "video"));
+        QVERIFY(!missing(a).wantsAnything());
+        options.transcript = options.audio = false;
+        QVERIFY(!missing(a).wantsAnything());
+        // The audio isn't missed where it wasn't to stay.
+        options = {};
+        options.keepAudio = false;
+        QVERIFY(QFile::remove(dir.filePath("Alter [HD] Titel [-a].opus")));
+        QVERIFY(!missing(a).wantsAnything());
+
+        // A site that lists other ids is told by the address in the transcript.
+        QVERIFY(write(dir.filePath("B [4711].md"), "---\ntitle: \"B\"\nurl: \"https://e.org/b\"\n---\n"));
+        QVERIFY(!missing(b).wantsAnything());
+        QVERIFY(write(dir.filePath("B [4711] (2).md"), "again"));
+        QCOMPARE(SavedFiles(dir.path()).transcripts(b), QStringList{dir.filePath("B [4711] (2).md")});
+
+        // A list that was renamed keeps its folder.
+        Collection list = course({"x"});
+        QCOMPARE(SavedFiles::folderFor(dir.path(), list), dir.filePath("Kurs - Teil - 1 [PL1]"));
+        QVERIFY(QDir(dir.path()).mkdir("Alter Name [PL1]"));
+        QCOMPARE(SavedFiles::folderFor(dir.path(), list), dir.filePath("Alter Name [PL1]"));
+        list.id.clear();
+        QCOMPARE(SavedFiles::folderFor(dir.path(), list), dir.path());
+    }
+
+    void indexListsTheTranscripts() {
+        QTemporaryDir dir;
+        const auto transcript = [&](const QString &id, const QByteArray &title) {
+            write(dir.filePath("T [" + id + "].md"),
+                  "---\ntitle: \"" + title + "\"\nurl: \"https://e.org\"\npublished: 2026-12-01\nduration: \"00:01:00\"\n---\nText\n");
+        };
+        transcript("b", "Zwei [neu]");
+        transcript("a", "Eins");
+        transcript("old2", "Alt 2");
+        transcript("old1", "Alt 1");
+        write(dir.filePath("Nur Text [c].txt"), "Text");
+        write(dir.filePath("Nur Ton [d].opus"), "sound");
+        const QString previous = "- [x](<T [old2].md>)\n- [x](<T [old1].md>)\n";
+        const QString index = SavedFiles(dir.path()).index(course({"a", "b", "c", "d"}), previous);
+        QVERIFY2(index.startsWith("---\ntitle: \"Kurs: Teil/1\"\nchannel: \"Der Kanal\"\nurl: \"https://www.youtube.com/playlist?list=PL1\"\n"
+                                  "transcripts: 5\n---\n"), qPrintable(index));
+        QVERIFY2(index.endsWith("- [Eins](<T [a].md>) (2026-12-01, 00:01:00)\n"
+                                "- [Zwei \\[neu\\]](<T [b].md>) (2026-12-01, 00:01:00)\n"
+                                "- [Video c](<Nur Text [c].txt>) (00:01:00)\n"
+                                "- [Alt 2](<T [old2].md>) (2026-12-01, 00:01:00)\n"
+                                "- [Alt 1](<T [old1].md>) (2026-12-01, 00:01:00)\n"), qPrintable(index));
+    }
+
+    void queueGetsEveryVideo() {
+        Studio studio;
+        const Collection list = course({"a", "b", "c", "d"});
+        studio.list({"a", "b", "c", "d"});
+        studio.touch("error-b", "ERROR: [youtube] b: Private video\n");
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended), skipped(&queue, &Queue::skippedOne);
+        queue.start(studio.options(), list, {0, 1, 3});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        // One that fails doesn't keep the rest from being done.
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 2);
+        QCOMPARE(queue.failed(), 1);
+        QCOMPARE(queue.folder(), studio.folder());
+        QVERIFY(studio.has("a", ".md") && studio.has("a", ".opus") && !studio.has("b", ".md") && !studio.has("c", ".md") && studio.has("d", ".md"));
+        QCOMPARE(queue.indexPath(), studio.folder() + "/index.md");
+        QCOMPARE(read(queue.indexPath()).count("\n- "), 2);
+
+        // Again with all of them: only what is missing gets looked up at all.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        const int calls = studio.calls();
+        queue.start(studio.options(), list, {0, 1, 2, 3});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
+        QCOMPARE(studio.calls(), calls + 4); // two look-ups, two downloads
+        QCOMPARE(queue.saved(), 2);
+        QCOMPARE(queue.skipped(), 2);
+        QCOMPARE(skipped[0][1].toStringList().size(), 1);
+        const QByteArray index = read(queue.indexPath());
+        QVERIFY(index.indexOf("[a].md") < index.indexOf("[b].md") && index.indexOf("[b].md") < index.indexOf("[c].md"));
+        QCOMPARE(leftovers(), QStringList());
+    }
+
+    void queueStopsWhenItIsStuck() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c", "d", "e", "f", "g"};
+        const Collection list = course(ids);
+        studio.list(ids);
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended);
+        // Asking on would only make it worse.
+        studio.touch("error", "ERROR: [youtube] a: Sign in to confirm you're not a bot\n");
+        queue.start(studio.options(), list, {0, 1, 2, 3, 4, 5, 6});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Failed);
+        QCOMPARE(studio.calls(), 1);
+        QVERIFY(queue.failure().contains("not a bot"));
+        QVERIFY(queue.indexPath().isEmpty());
+        // Whatever it is, it's not about one video.
+        studio.touch("error", "ERROR: [youtube] a: Something new\n");
+        queue.start(studio.options(), list, {0, 1, 2, 3, 4, 5, 6});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
+        QCOMPARE(queue.state(), Queue::Failed);
+        QCOMPARE(queue.failed(), 5);
+        QVERIFY(queue.failure().contains("Something new"));
+    }
+
+    void queueTakesItsTime() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended);
+        queue.setPace({2, 1500});
+        queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
+        QCOMPARE(queue.saved(), 2);
+        QCOMPARE(studio.calls(), 4);
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.saved(), 3);
+
+        // Stopping doesn't wait for the pause to be over.
+        QVERIFY(QDir(studio.folder()).removeRecursively());
+        queue.setPace({1, 60000});
+        queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
+        queue.cancel();
+        QCOMPARE(queue.state(), Queue::Cancelled);
+        QCOMPARE(ended.count(), 2);
+        // And what is done is in the index already.
+        QVERIFY(read(studio.folder() + "/index.md").contains("[a].md"));
+    }
+
+    void queueGoesOnWhereItStopped() {
+        Studio studio;
+        studio.list({"a", "b"});
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy started(&queue, &Queue::started), ended(&queue, &Queue::ended);
+        queue.start(studio.options(), course({"a", "b"}), {0, 1});
+        QTRY_COMPARE_WITH_TIMEOUT(started.count(), 2, 10000);
+        studio.transcriber.wait = true;
+        QTRY_COMPARE(job->stage(), Job::Transcribing);
+        queue.cancel();
+        QTRY_COMPARE(ended.count(), 1);
+        QCOMPARE(queue.state(), Queue::Cancelled);
+        // The audio had arrived, so it isn't fetched twice, also when YouTube
+        // has another title for it by now.
+        QVERIFY(studio.has("b", ".opus") && !studio.has("b", ".md"));
+        studio.transcriber.wait = false;
+        studio.describe({{"title", "Ein anderer Titel"}});
+        const int calls = studio.calls();
+        queue.start(studio.options(), course({"a", "b"}), {0, 1});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(studio.calls(), calls + 1);
+        QVERIFY(studio.has("b", ".md"));
+    }
+
+    void readerUsesWhatArrived() {
+        Studio studio;
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.start("https://e.org");
+        QTRY_COMPARE(ended.count(), 1);
+        QCOMPARE(reader.failure(), QString("No such list"));
+
+        studio.list({"a", "b", "c"});
+        studio.touch("hang-list");
+        reader.start("https://e.org", 2); // no more than asked for
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 3000);
+        QCOMPARE(reader.collection().videos.size(), 2);
+        QVERIFY(reader.failure().isEmpty() && !reader.stopped());
+        reader.start("https://e.org");
+        QTRY_COMPARE(reader.collection().videos.size(), 3);
+        QVERIFY(reader.running());
+        reader.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 3000);
+        QVERIFY(reader.failure().isEmpty() && reader.stopped());
+
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-list")));
+        studio.touch("list.jsonl", "{\"id\": \"PL2\", \"ie_key\": \"YoutubeTab\", \"url\": \"https://www.youtube.com/playlist?list=PL2\"}\n");
+        reader.start("https://e.org");
+        QTRY_COMPARE(ended.count(), 4);
+        QVERIFY(reader.failure().contains("lists playlists"));
+        studio.touch("list.jsonl");
+        reader.start("https://e.org");
+        QTRY_COMPARE(ended.count(), 5);
+        QVERIFY(reader.failure().contains("no videos"));
+    }
+
+    void videoListIsTicked() {
+        QTemporaryDir dir;
+        JobOptions options;
+        options.outputDirectory = dir.path();
+        Collection channel;
+        QJsonObject live = onTab("videos");
+        live["live_status"] = "is_live";
+        channel.add(listed("a", "Rust lernen", onTab("videos")));
+        channel.add(listed("b", "Rust im Kernel", onTab("videos")));
+        channel.add(listed("c", "Kochen", onTab("videos")));
+        channel.add(listed("d", "Jetzt live", live));
+        VideoList list;
+        list.grow(channel);
+        channel.add(listed("e", "Rust kurz", onTab("shorts")));
+        list.grow(channel);
+        // The first kind is ticked, without what can't be had.
+        QCOMPARE(list.total(), 5);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2}));
+        const auto section = [&](int index, const char *key) { return list.sections()[index].toMap()[key]; };
+        QCOMPARE(section(0, "ticked").toInt(), 2);
+        QCOMPARE(section(0, "count").toInt(), 4);
+        QCOMPARE(section(1, "ticked").toInt(), 0);
+        list.toggle(3);
+        QCOMPARE(list.ticked(), 3);
+        list.toggle(1);
+        QCOMPARE(section(0, "ticked").toInt(), 1);
+        list.tickSection(1, true);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 2, 4}));
+
+        // Choosing goes by what is shown.
+        list.setFilter("rust  KERN");
+        QCOMPARE(list.shown(), 1);
+        list.setFilter("rust");
+        QCOMPARE(list.shown(), 3);
+        QCOMPARE(list.data(list.index(1), VideoList::TitleRole).toString(), QString("Rust im Kernel"));
+        list.tickFirst(2);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1}));
+        list.tickFirst(100);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 4}));
+        list.setFilter("");
+        list.tickFirst(0);
+        QCOMPARE(list.ticked(), 0);
+        list.tickFirst(100);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
+
+        // What is there already needs no tick, until more is wanted of it.
+        QVERIFY(QDir(dir.path()).mkdir("Der Kanal [@kanal]"));
+        QVERIFY(write(dir.filePath("Der Kanal [@kanal]/x [b].md"), "text") && write(dir.filePath("Der Kanal [@kanal]/x [b].opus"), "x"));
+        list.compare(channel, options);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 2, 4}));
+        QCOMPARE(list.data(list.index(1), VideoList::StateRole).toInt(), int(VideoList::There));
+        options.formats |= TranscriptFormat::Text;
+        list.compare(channel, options);
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
+
+        list.setState(2, VideoList::Working);
+        QCOMPARE(list.currentRow(), 2);
+        list.setState(2, VideoList::Failed, "Weg");
+        QVERIFY(list.tickedPlaces().contains(2)); // to try it again
+        list.setState(0, VideoList::There);
+        QVERIFY(!list.tickedPlaces().contains(0));
+        QCOMPARE(list.currentRow(), -1);
     }
 
     void jobSavesAudioAndTranscript() {
@@ -801,7 +1189,7 @@ private slots:
         QCOMPARE(studio.calls(), 0);
 
         studio.describe({{"_type", "playlist"}});
-        QVERIFY(studio.finish(studio.options())->failure().contains("playlist"));
+        QVERIFY(studio.finish(studio.options())->isCollection());
         studio.describe({{"live_status", "is_live"}});
         QVERIFY(studio.finish(studio.options())->failure().contains("live stream"));
         studio.touch("error", "ERROR: [youtube] abc123: Private video\n");
@@ -1027,6 +1415,7 @@ private slots:
         QVERIFY(!isCommandLine({"https://youtu.be/abc"}));
         QVERIFY(isCommandLine({"get", "https://youtu.be/abc"}));
         QVERIFY(isCommandLine({"speakers", "talk.md"}));
+        QVERIFY(isCommandLine({"list", "https://youtu.be/abc"}));
         QVERIFY(isCommandLine({"models"}));
         QVERIFY(isCommandLine({"--version"}));
         QVERIFY(isCommandLine({"gte"}));
@@ -1083,6 +1472,78 @@ private slots:
         ::kill(pid_t(process.processId()), SIGINT);
         QVERIFY(process.waitForFinished(5000));
         QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(process.exitCode(), 1);
+        QVERIFY(process.readAllStandardError().contains("Stopped"));
+        QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
+    }
+
+    void commandLineTakesLists() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        process.setProcessEnvironment(environment);
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        const auto run = [&](const QStringList &arguments) {
+            if (process.isOpen()) {
+                process.readAllStandardOutput();
+                process.readAllStandardError();
+            }
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        const auto object = [&] { return QJsonDocument::fromJson(process.readAllStandardOutput()).object(); };
+
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(process.readAllStandardOutput().startsWith("1\t00:01:00\thttps://www.youtube.com/watch?v=a\tVideo a\n2\t"));
+        QCOMPARE(run({"list", link, "--items", "2-", "--json"}), 0);
+        const QJsonObject listing = object();
+        QCOMPARE(listing.value("title").toString(), QString("Kurs: Teil/1"));
+        QCOMPARE(listing.value("videos").toArray().size(), 2);
+        QCOMPARE(listing.value("videos").toArray()[0].toObject().value("number").toInt(), 2);
+        for (const QStringList &wrong : {QStringList{"list"}, {"list", "nonsense"}, {"list", link, "--items", "0"}, {"get", link, "--items", "3-1"},
+                                         {"get", link, link, "--all"}, {"get", link, "--items", "a"}})
+            QCOMPARE(run(wrong), 2);
+
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+        // A whole channel is never fetched by accident.
+        QCOMPARE(run(QStringList{"get", link} + sound), 1);
+        QVERIFY(process.readAllStandardError().contains("--items"));
+        QCOMPARE(run(QStringList{"get", link, "--items", "7"} + sound), 1);
+        QVERIFY(process.readAllStandardError().contains("only 3 videos"));
+
+        QCOMPARE(run(QStringList{"get", link, "--items", "1,3"} + sound), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QVERIFY(studio.has("a", ".opus") && !studio.has("b", ".opus") && studio.has("c", ".opus"));
+        studio.touch("error-b", "ERROR: [youtube] b: Private video\n");
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 1);
+        const QJsonObject result = object();
+        QVERIFY(!result.value("ok").toBool(true));
+        QCOMPARE(result.value("folder").toString(), studio.folder());
+        const QJsonArray videos = result.value("videos").toArray();
+        QCOMPARE(videos.size(), 3);
+        QCOMPARE(videos[0].toObject().value("status").toString(), QString("present"));
+        QVERIFY(videos[0].toObject().value("media").toString().endsWith("[a].opus"));
+        QCOMPARE(videos[1].toObject().value("status").toString(), QString("failed"));
+        QCOMPARE(videos[1].toObject().value("error").toString(), QString("Private video"));
+        QCOMPARE(videos[1].toObject().value("title").toString(), QString("Video b"));
+
+        // Several links are no list, and go where a single one would.
+        QCOMPARE(run(QStringList{"get", "https://youtu.be/a", "https://youtu.be/c", "https://youtu.be/a"} + sound), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QCOMPARE(studio.files().size(), 2);
+
+        // Ctrl+C in the middle of one keeps what is done.
+        QVERIFY(QDir(studio.folder()).removeRecursively());
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        studio.touch("hang");
+        const int calls = studio.calls();
+        process.start(OMATRANSCRIBE_BINARY, QStringList{"get", link, "--all"} + sound);
+        QTRY_COMPARE_WITH_TIMEOUT(studio.calls(), calls + 3, 10000);
+        ::kill(pid_t(process.processId()), SIGINT);
+        QVERIFY(process.waitForFinished(5000));
         QCOMPARE(process.exitCode(), 1);
         QVERIFY(process.readAllStandardError().contains("Stopped"));
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
@@ -1453,6 +1914,81 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
         QTRY_VERIFY(find("failure")->isVisible());
         QVERIFY(find("failure")->property("text").toString().contains("isn't a link"));
+
+        // A playlist shows its videos first, all ticked.
+        studio.list({"a", "b", "c"});
+        studio.touch("error-b", "ERROR: [youtube] b: Private video\n");
+        url->setProperty("text", "https://www.youtube.com/watch?v=S9K0c4mFcq8&list=PL1");
+        QVERIFY(find("playlistBox")->isVisible()); // one of its videos, or all?
+        url->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+        QVERIFY(!find("playlistBox")->isVisible());
+        QCOMPARE(start->property("text").toString(), QString("Start"));
+        url->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QTRY_VERIFY(find("listCard")->isVisible());
+        QVERIFY(!find("job")->isVisible());
+        QCOMPARE(find("listTitle")->property("text").toString(), QString("Kurs: Teil/1"));
+        QCOMPARE(find("folder")->property("text").toString(), Backend::shortPath(studio.folder()));
+        QCOMPARE(start->property("text").toString(), QString("Start 3 videos"));
+        QTRY_VERIFY(find("video2"));
+        click(find("video2"));
+        QCOMPARE(start->property("text").toString(), QString("Start 2 videos"));
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        for (const char letter : QByteArray("o c"))
+            QTest::keyClick(window, letter);
+        QTRY_COMPARE(backend.list()->shown(), 1);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(backend.list()->shown(), 3);
+        // Another link has nothing to do with it, and the list waits.
+        url->setProperty("text", "https://youtu.be/other");
+        QCOMPARE(start->property("text").toString(), QString("Start"));
+        url->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+
+        click(start);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(find("summary")->property("text").toString(), QString("1 saved · 1 didn't work"));
+        QCOMPARE(find("openButton")->property("text").toString(), QString("Open overview"));
+        QVERIFY(!find("copyButton")->isVisible() && !find("voicesHint")->isVisible());
+        QVERIFY(studio.has("a", ".txt"));
+        // What failed is ticked for another try, and Stop goes by the pause too.
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        studio.transcriber.wait = true;
+        click(start);
+        QTRY_COMPARE(backend.stage(), QString("Transcribing"));
+        QVERIFY(find("stageText")->property("text").toString().startsWith("Video 1 of 1 · "));
+        QCOMPARE(backend.list()->currentRow(), 1);
+        backend.cancel();
+        QTRY_COMPARE(backend.stage(), QString("Cancelled"));
+        studio.transcriber.wait = false;
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
+        // Its audio had arrived, so without a transcript nothing is left to do.
+        backend.setTranscript(false);
+        backend.setAudio(true);
+        QCOMPARE(backend.list()->ticked(), 0);
+        QVERIFY(!start->isEnabled());
+        backend.setTranscript(true);
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
+
+        // Loading it again shows what is new.
+        studio.list({"new", "a", "b", "c"});
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 2, 3}));
+        QVERIFY(find("reloadButton")->isVisible() && backend.voices().isEmpty());
+        studio.list({"a", "b", "c"});
+
+        // A list that takes long can be cut short, which asks nothing.
+        studio.touch("hang-list");
+        url->setProperty("text", "https://www.youtube.com/@kanal");
+        url->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.stage(), QString("Listing"));
+        QTRY_COMPARE(backend.list()->total(), 3);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 3000);
+        QVERIFY(start->isEnabled());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, Qt::Key_F1);

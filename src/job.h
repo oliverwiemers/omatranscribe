@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QObject>
-#include <QPointer>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <atomic>
@@ -9,12 +8,12 @@
 #include <memory>
 #include <vector>
 
+#include "command.h"
 #include "render.h"
 #include "transcriber.h"
 #include "videoinfo.h"
 
 class ModelStore;
-class QProcess;
 class QThread;
 
 struct JobOptions {
@@ -82,13 +81,15 @@ public:
     QString mediaPath() const { return m_mediaPath; }
     QString language() const { return m_transcript.language; }
     QString failure() const { return m_failure; }
+    // It failed because the link leads to many videos.
+    bool isCollection() const { return m_isCollection; }
+    // It failed at something that would fail the next video too.
+    bool isStuck() const { return m_isStuck; }
     QStringList warnings() const { return m_warnings; }
 
     // name is the file's, without an ending.
     static QStringList downloadArguments(const JobOptions &options, const QString &name,
                                          const QString &workDirectory, const QString &infoFile);
-    // The reason in what yt-dlp printed, without its own prefixes.
-    static QString ytDlpError(const QString &output);
 
 signals:
     void changed();
@@ -96,10 +97,8 @@ signals:
     void ended();
 
 private:
-    using Finished = std::function<void(bool ok, const QByteArray &output, const QString &errors)>;
-
-    void run(const QString &program, const QStringList &arguments, Finished finished,
-             std::function<void(const QByteArray &line)> onLine = {});
+    // Runs a program, and then goes on with finished unless the job was cancelled.
+    void run(const QString &program, const QStringList &arguments, Command::Finished finished, Command::Line onLine = {});
     // Does the work on a thread, and then goes on here unless it was cancelled.
     void inBackground(std::function<void()> work, std::function<void()> then);
     Transcriber::Progress progressFromThread();
@@ -114,9 +113,9 @@ private:
     void write();
     void setStage(Stage stage);
     void setProgress(double progress);
-    void fail(const QString &reason);
+    void fail(const QString &reason, bool stuck = false);
     void end(Stage stage);
-    void stopProcess();
+    QString baseName() const;
     QString existingMedia(const QString &name) const;
 
     Transcriber *m_transcriber;
@@ -130,10 +129,10 @@ private:
     Transcript m_transcript;
     QString m_mediaPath, m_failure;
     QStringList m_transcriptPaths, m_warnings;
-    bool m_reusedMedia = false;
+    bool m_reusedMedia = false, m_isCollection = false, m_isStuck = false;
 
     std::unique_ptr<QTemporaryDir> m_work;
-    QPointer<QProcess> m_process;
+    Command m_command;
     QThread *m_thread = nullptr;
     std::vector<qint16> m_pcm;
     std::atomic<bool> m_cancel{false};

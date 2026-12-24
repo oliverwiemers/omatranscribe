@@ -2,18 +2,21 @@
 
 # Omatranscribe
 
-Paste the link of a video and get what is said in it as text, made on your own machine. Built for [Omarchy](https://omarchy.org), and for handing transcripts to language models and agents.
+Paste the link of a video, a playlist or a channel and get what is said in it as text, made on your own machine. Built for [Omarchy](https://omarchy.org), and for handing transcripts to language models and agents.
 
 ![A finished transcript in Omatranscribe](docs/screenshot.png)
 
+![A channel being worked through, one video after the other](docs/list.png)
+
 - **Transcript, audio, video**, in any combination. A transcript needs the sound, so asking for one ticks the audio too.
+- **Playlists and channels.** Pick the videos from a list, by section, by title or the newest few, and they are done one after the other. They get a folder of their own with an `index.md` that links every transcript, which is what to hand to an agent.
 - **Local.** The speech models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) on the GPU over Vulkan, or on the CPU without one: Whisper large-v3-turbo, the most complete, or Parakeet Ultra, twice as fast for 25 European languages.
 - **Who says what.** Up to eight voices are told apart. Name them in the window or from the command line, and give two the same name to make them one. The names go straight into the files, whatever else you changed there.
 - **Made for language models.** Markdown with the video's details as front matter, its chapters as headings, and one timestamp per turn or paragraph instead of one per line. Plain text and SRT subtitles too, and timestamps can be left out.
 - **Nothing encoded twice.** Audio stays the original Opus, video is AV1 where YouTube has it, up to the resolution you pick, in Matroska. Or pick H.264 and AAC in MP4, which play on any device.
-- **Nothing replaced.** Files that are already there are used again, and a second transcript gets a number.
+- **Nothing replaced, nothing done twice.** Files that are already there are used again. A list skips the videos it has, so starting it again goes on where it stopped, or gets what is new on a channel.
 
-For now it takes one video at a time. Playlists, channels, signing in with a browser's cookies and local files are in [the plan](docs/plan.md) (in German).
+Signing in with a browser's cookies and local files are still to come; they are in [the plan](docs/plan.md) (in German).
 
 ## Command line
 
@@ -23,13 +26,20 @@ omatranscribe get https://youtu.be/VIDEO --discard-audio --json
 omatranscribe get https://youtu.be/VIDEO --format md,srt --model parakeet
 omatranscribe get https://youtu.be/VIDEO --video --no-transcript --max-resolution 2160
 
+omatranscribe list https://www.youtube.com/@CHANNEL --items 1-20
+omatranscribe get https://www.youtube.com/@CHANNEL --items 1-20 --json
+omatranscribe get https://www.youtube.com/playlist?list=ID --all --discard-audio
+omatranscribe get https://youtu.be/ONE https://youtu.be/TWO
+
 omatranscribe speakers talk.md                      # who is in it
 omatranscribe speakers talk.md talk.srt --name "Speaker 1=Ada" --name "Speaker 3=Ada"
 
 omatranscribe models                                # which are here, and how big
 ```
 
-None of these need a display. `get` prints the path of each file it saved, or one JSON object with `--json`; progress and errors go to stderr. The exit code is 0 when it worked, 1 when it didn't, and 2 for a mistake in the command. `omatranscribe --help` lists every option.
+None of these need a display. `get` prints the path of each file it saved, or one JSON object with `--json`; progress and errors go to stderr. The exit code is 0 when all of it worked, 1 when something didn't, and 2 for a mistake in the command. `omatranscribe --help` lists every option.
+
+A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `failed`, or `unavailable` for live streams and members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked.
 
 An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`.
 
@@ -47,12 +57,15 @@ A transcript downloads those it needs from [Hugging Face](https://huggingface.co
 
 | Key | Action |
 | --- | --- |
-| Enter | Start |
+| Enter | Start, or load the list |
 | Esc | Stop |
 | Ctrl+1, Ctrl+2, Ctrl+3 | Transcript, audio, video on or off |
 | Ctrl+D | Change the folder |
 | Ctrl+M | Speech models |
-| Ctrl+O | Open the transcript |
+| Ctrl+F | Filter the list |
+| Ctrl+R | Reload the list |
+| Space | Tick a video in the list |
+| Ctrl+O | Open the transcript, or the overview of a list |
 | Ctrl+Shift+C | Copy the transcript |
 | Ctrl+Shift+O | Open the folder |
 | F1 | Show the shortcuts |

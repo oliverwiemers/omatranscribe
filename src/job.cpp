@@ -4,26 +4,17 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
-#include <QProcess>
-#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
-#include <QTimer>
 #include <algorithm>
 #include <cstring>
-#include <signal.h>
 
 #include "audio.h"
 #include "modelstore.h"
 #include "speakernames.h"
+#include "ytdlp.h"
 
 namespace {
-
-// The user's own yt-dlp configuration could rename or convert what the app
-// expects to find, so it is left out, and with it any runtime it names: YouTube
-// needs one of these to be read at all.
-const QStringList kYtDlpBasics{"--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "node",
-                               "--js-runtimes",   "quickjs",       "--no-playlist"};
 
 // Which of the streams as YouTube has them, never encoded again: those in the
 // best codec, or in the one that plays everywhere. The original language comes
@@ -61,18 +52,12 @@ Job::Job(Transcriber *transcriber, ModelStore *models, const Tools &tools, QObje
     });
     connect(m_models, &ModelStore::failed, this, [this](const QString &reason) {
         if (m_stage == FetchingModel)
-            fail(tr("Downloading the speech model failed: %1").arg(reason));
+            fail(tr("Downloading the speech model failed: %1").arg(reason), true);
     });
 }
 
 Job::~Job() {
     m_cancel = true;
-    stopProcess();
-    if (m_process) {
-        m_process->disconnect(this);
-        if (!m_process->waitForFinished(2000))
-            m_process->kill();
-    }
     if (m_thread)
         m_thread->wait();
 }
@@ -91,6 +76,8 @@ void Job::start(const JobOptions &options) {
     m_failure.clear();
     m_warnings.clear();
     m_reusedMedia = false;
+    m_isCollection = false;
+    m_isStuck = false;
     m_cancel = false;
     m_work.reset();
     setStage(LookingUp);
@@ -100,13 +87,13 @@ void Job::start(const JobOptions &options) {
     if (!m_options.wantsAnything())
         return fail(tr("Pick a transcript, audio or video first."));
     if (m_options.transcript && m_models->model(m_options.model).key.isEmpty())
-        return fail(tr("There is no speech model called %1.").arg(m_options.model));
+        return fail(tr("There is no speech model called %1.").arg(m_options.model), true);
     if (QStandardPaths::findExecutable(m_tools.ytDlp).isEmpty())
-        return fail(tr("%1 isn't installed.").arg("yt-dlp"));
+        return fail(tr("%1 isn't installed.").arg("yt-dlp"), true);
     if (QStandardPaths::findExecutable(m_tools.ffmpeg).isEmpty())
-        return fail(tr("%1 isn't installed.").arg("ffmpeg"));
+        return fail(tr("%1 isn't installed.").arg("ffmpeg"), true);
     if (!QDir().mkpath(m_options.outputDirectory) || !QFileInfo(m_options.outputDirectory).isWritable())
-        return fail(tr("Can't write to the folder %1.").arg(m_options.outputDirectory));
+        return fail(tr("Can't write to the folder %1.").arg(m_options.outputDirectory), true);
 
     // Unfinished downloads live here, so nothing half done lands in the folder
     // and stopping leaves no trace.
@@ -114,7 +101,7 @@ void Job::start(const JobOptions &options) {
     QDir().mkpath(cache);
     m_work = std::make_unique<QTemporaryDir>(cache + "/work-XXXXXX");
     if (!m_work->isValid())
-        return fail(tr("Can't create the folder %1.").arg(cache));
+        return fail(tr("Can't create the folder %1.").arg(cache), true);
     lookUp();
 }
 
@@ -127,85 +114,37 @@ void Job::cancel() {
         end(Cancelled);
     } else {
         // The process or the thread notices, stops, and ends the job.
-        stopProcess();
+        m_command.stop();
     }
 }
 
-void Job::stopProcess() {
-    if (!m_process || m_process->state() == QProcess::NotRunning)
-        return;
-    // yt-dlp starts ffmpeg, so the signal goes to its whole session. One that
-    // doesn't take the hint is killed.
-    const auto pid = pid_t(m_process->processId());
-    if (pid <= 0)
-        return;
-    ::kill(-pid, SIGTERM);
-    QTimer::singleShot(3000, m_process, [process = m_process.data(), pid] {
-        if (process->state() != QProcess::NotRunning)
-            ::kill(-pid, SIGKILL);
-    });
-}
-
-void Job::run(const QString &program, const QStringList &arguments, Finished finished,
-              std::function<void(const QByteArray &)> onLine) {
-    auto *process = new QProcess(this);
-    m_process = process;
-    // A session of its own: Ctrl+C in a terminal reaches the app alone, which
-    // then stops everything in order.
-    QProcess::UnixProcessParameters parameters;
-    parameters.flags = QProcess::UnixProcessFlag::CreateNewSession;
-    process->setUnixProcessParameters(parameters);
-    process->setStandardInputFile(QProcess::nullDevice());
-
-    if (onLine) {
-        connect(process, &QProcess::readyReadStandardOutput, this, [process, onLine] {
-            while (process->canReadLine())
-                onLine(process->readLine().trimmed());
-        });
-    }
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
-        // Every other error is followed by finished().
-        if (error != QProcess::FailedToStart)
-            return;
-        process->deleteLater();
-        fail(process->errorString());
-    });
-    connect(process, &QProcess::finished, this, [this, process, finished, onLine](int code, QProcess::ExitStatus status) {
-        process->deleteLater();
-        if (onLine)
-            while (process->canReadLine())
-                onLine(process->readLine().trimmed());
-        if (m_cancel)
-            return end(Cancelled);
-        finished(status == QProcess::NormalExit && code == 0, process->readAllStandardOutput(),
-                 QString::fromUtf8(process->readAllStandardError()));
-    });
-    process->start(program, arguments);
-}
-
-QString Job::ytDlpError(const QString &output) {
-    static const QRegularExpression prefix("^ERROR: (?:\\[[^\\]]+\\]\\s*)?(?:[\\w-]+: )?");
-    QString reason;
-    for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
-        if (line.startsWith("ERROR: "))
-            reason = line.trimmed().remove(prefix);
-    return reason.isEmpty() ? output.trimmed().section('\n', -1) : reason;
+void Job::run(const QString &program, const QStringList &arguments, Command::Finished finished, Command::Line onLine) {
+    m_command.start(
+        program, arguments,
+        [this, finished](bool ok, const QByteArray &output, const QString &errors) {
+            if (m_cancel)
+                end(Cancelled);
+            else
+                finished(ok, output, errors);
+        },
+        onLine);
 }
 
 void Job::lookUp() {
     // A channel lists thousands of videos; one tells that it is a channel. With
     // the streams it is to pick, it also tells the resolution they come in.
-    const QStringList arguments = kYtDlpBasics + streamArguments(m_options)
+    const QStringList arguments = ytDlpBasics() + streamArguments(m_options)
         + QStringList{"-J", "--flat-playlist", "--playlist-items", "1", "--", m_options.url};
     run(m_tools.ytDlp, arguments, [this](bool ok, const QByteArray &output, const QString &errors) {
         if (!ok)
-            return fail(ytDlpError(errors));
+            return fail(ytDlpError(errors), ytDlpIsStuck(errors));
         const Probe probe = readProbe(output);
         switch (probe.problem) {
         case Probe::Unreadable:
             return fail(tr("yt-dlp gave no details about this video."));
         case Probe::Collection:
-            return fail(tr("This is a playlist or a channel. For now, paste the link of a single video."));
+            m_isCollection = true;
+            return fail(tr("This is a playlist or a channel, not a single video."));
         case Probe::Live:
             return fail(tr("This is a live stream. Try again once it has ended."));
         case Probe::None:
@@ -218,6 +157,18 @@ void Job::lookUp() {
         info.close();
         chooseMedia();
     });
+}
+
+// What files of this video are called, without what comes after its id. YouTube
+// shows the same video with changing titles, so the first one here sticks.
+QString Job::baseName() const {
+    const QString mark = '[' + fileId(m_video.id) + ']';
+    for (const QString &file : QDir(m_options.outputDirectory).entryList(QDir::Files, QDir::Name)) {
+        const qsizetype end = file.lastIndexOf(mark) + mark.size();
+        if (file.contains(mark) && (file.mid(end, 1) == "." || file.mid(end, 2) == " ("))
+            return file.left(end);
+    }
+    return fileBaseName(m_video.title, m_video.id);
 }
 
 QString Job::existingMedia(const QString &name) const {
@@ -238,7 +189,7 @@ void Job::chooseMedia() {
     // Videos that carry no sound say so in their name, so one downloaded
     // without is never taken for one with it.
     const bool silent = m_options.video && !m_options.wantsSound();
-    const QString name = fileBaseName(m_video) + (silent ? " (no sound)" : "");
+    const QString name = baseName() + (silent ? " (no sound)" : "");
     const QString existing = existingMedia(name);
     if (existing.isEmpty() || !m_options.video || m_video.resolution <= 0)
         return useOrDownload(name);
@@ -263,7 +214,7 @@ void Job::useOrDownload(const QString &name) {
 
 QStringList Job::downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
                                    const QString &infoFile) {
-    QStringList arguments = kYtDlpBasics + streamArguments(options);
+    QStringList arguments = ytDlpBasics() + streamArguments(options);
     arguments << "--no-simulate" << "--quiet" << "--progress" << "--newline" << "--no-mtime" << "--embed-metadata"
               << "--progress-template"
               << "download:PROGRESS %(info.format_id)s %(progress.downloaded_bytes)s %(progress.total_bytes)s "
@@ -297,7 +248,7 @@ void Job::download(const QString &name) {
         m_tools.ytDlp, downloadArguments(m_options, name, m_work->path(), m_work->filePath("info.json")),
         [this](bool ok, const QByteArray &, const QString &errors) {
             if (!ok || m_mediaPath.isEmpty())
-                return fail(ytDlpError(errors));
+                return fail(ytDlpError(errors), ytDlpIsStuck(errors));
             fetchModel();
         },
         [this, streams](const QByteArray &line) {
@@ -434,7 +385,7 @@ void Job::write() {
     // An earlier transcript may have been edited since, so it is never
     // replaced. The files of one job have one name.
     const QDir folder(m_options.outputDirectory);
-    const QString base = fileBaseName(m_video);
+    const QString base = baseName();
     QString name = base;
     auto taken = [&] {
         return std::any_of(kTranscriptFormats.begin(), kTranscriptFormats.end(), [&](TranscriptFormat format) {
@@ -472,8 +423,9 @@ void Job::setProgress(double progress) {
     emit changed();
 }
 
-void Job::fail(const QString &reason) {
+void Job::fail(const QString &reason, bool stuck) {
     m_failure = reason;
+    m_isStuck = stuck;
     end(Failed);
 }
 

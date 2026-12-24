@@ -1,0 +1,28 @@
+#include "ytdlp.h"
+
+#include <QRegularExpression>
+
+const QStringList &ytDlpBasics() {
+    // The user's own yt-dlp configuration could rename or convert what the app
+    // expects to find, so it is left out, and with it any runtime it names:
+    // YouTube needs one of these to be read at all.
+    static const QStringList basics{"--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "node",
+                                    "--js-runtimes",   "quickjs",       "--no-playlist"};
+    return basics;
+}
+
+QString ytDlpError(const QString &output) {
+    static const QRegularExpression prefix("^ERROR: (?:\\[[^\\]]+\\]\\s*)?(?:[\\w-]+: )?");
+    QString reason;
+    for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
+        if (line.startsWith("ERROR: "))
+            reason = line.trimmed().remove(prefix);
+    return reason.isEmpty() ? output.trimmed().section('\n', -1) : reason;
+}
+
+bool ytDlpIsStuck(const QString &output) {
+    static const QRegularExpression signs("not a bot|rate-limited|try again later|HTTP Error 429|Failed to resolve|name resolution"
+                                          "|Network is unreachable|No route to host|Connection refused|No space left on device",
+                                          QRegularExpression::CaseInsensitiveOption);
+    return signs.match(ytDlpError(output)).hasMatch();
+}

@@ -59,22 +59,27 @@ QString normalizedUrl(const QString &text) {
     return url.isValid() && web && url.host().contains('.') ? link : QString();
 }
 
-QString fileBaseName(const VideoInfo &video) {
-    // Only the slash is forbidden on Linux, but transcripts get synced and
-    // sent to systems that refuse more.
-    auto safe = [](QString text) {
-        static const QRegularExpression separators("\\s*[/\\\\:|]\\s*"), dropped("[*?\"<>\\x{0}-\\x{1f}\\x{7f}]");
-        text.replace(separators, " - ").remove(dropped);
-        text = text.simplified();
-        while (text.startsWith('.') || text.startsWith('-') || text.startsWith(' '))
-            text.remove(0, 1);
-        return text;
-    };
+namespace {
 
+// Only the slash is forbidden on Linux, but transcripts get synced and sent to
+// systems that refuse more.
+QString safe(QString text) {
+    static const QRegularExpression separators("\\s*[/\\\\:|]\\s*"), dropped("[*?\"<>\\x{0}-\\x{1f}\\x{7f}]");
+    return text.replace(separators, " - ").remove(dropped).simplified();
+}
+
+} // namespace
+
+QString fileId(const QString &id) { return safe(id).left(40); }
+
+QString fileBaseName(const QString &title, const QString &id) {
     // File names hold 255 bytes; this leaves room for the id and an ending.
-    QString title = safe(video.title);
-    while (title.toUtf8().size() > 160)
-        title.chop(title.back().isLowSurrogate() ? 2 : 1);
-    QString id = safe(video.id).left(40);
-    return title.trimmed().isEmpty() ? QString("[%1]").arg(id) : QString("%1 [%2]").arg(title.trimmed(), id);
+    QString name = safe(title);
+    // A leading dot hides a file, and a dash makes it look like an option.
+    while (name.startsWith('.') || name.startsWith('-') || name.startsWith(' '))
+        name.remove(0, 1);
+    while (name.toUtf8().size() > 160)
+        name.chop(name.back().isLowSurrogate() ? 2 : 1);
+    name = name.trimmed();
+    return name.isEmpty() ? QString("[%1]").arg(fileId(id)) : QString("%1 [%2]").arg(name, fileId(id));
 }

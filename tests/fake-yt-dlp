@@ -2,11 +2,30 @@
 # Stands in for yt-dlp in the tests. It knows one video, info.json beside it; an
 # "error" file beside it is what it fails with, and a "hang" file makes the
 # download take half a minute.
+#
+# With a list.jsonl it knows a list too, and any video in that as one like
+# info.json with its own id. "error-ID" is for one of them alone, and a
+# "hang-list" file keeps the list from ending.
 here="$(dirname "$0")"
 printf '%s\n' "$*" >> "$here/calls"
+if [[ " $* " == *" --lazy-playlist "* ]]; then
+  cat "$here/list.jsonl" 2>/dev/null || { echo "ERROR: [youtube:tab] x: No such list" >&2; exit 1; }
+  [[ -f "$here/hang-list" ]] && sleep 30
+  exit
+fi
 if [[ " $* " == *" -J "* ]]; then
-  if [[ -f "$here/error" ]]; then cat "$here/error" >&2; exit 1; fi
-  cat "$here/info.json"
+  url="${!#}"
+  id="${url##*[=/]}"
+  for error in "$here/error" "$here/error-$id"; do
+    if [[ -f "$error" ]]; then cat "$error" >&2; exit 1; fi
+  done
+  if [[ ! -f "$here/list.jsonl" ]]; then
+    cat "$here/info.json"
+  elif grep -q "\"id\":\"$id\"" "$here/list.jsonl"; then
+    sed "s/abc123/$id/g" "$here/info.json"
+  else
+    echo '{"_type": "playlist"}'
+  fi
   exit
 fi
 [[ -f "$here/hang" ]] && sleep 30

@@ -8,15 +8,20 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSocketNotifier>
+#include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "collection.h"
 #include "job.h"
 #include "modelstore.h"
+#include "queue.h"
 #include "speakernames.h"
 
 namespace {
@@ -25,7 +30,9 @@ const char *const kHelp = R"(Omatranscribe downloads a video and turns what is s
 
 Usage:
   omatranscribe [open] [URL]        Open the window, with the link filled in
-  omatranscribe get URL [options]   Do it here, without a window
+  omatranscribe get URL... [options]
+                                    Do it here, without a window
+  omatranscribe list URL            Show the videos of a playlist or channel
   omatranscribe speakers FILE...    List or name the speakers in transcripts
   omatranscribe models              List, download or remove the speech models
 
@@ -51,6 +58,19 @@ Options for get:
 Without --json, get prints the path of each file it saved, the transcripts
 first. Progress and errors go to stderr.
 
+Playlists and channels:
+  omatranscribe list URL [--items LIST] [--json]
+  omatranscribe get URL --items 1-10,15
+  omatranscribe get URL --all
+The numbers are those that list shows; a channel starts with its newest video.
+Each playlist or channel gets a folder of its own inside --output-dir, with an
+index.md that links every transcript in it. Videos that are already there are
+skipped, so the same command goes on where it stopped. One that fails doesn't
+stop the others. After the first 20 it starts one every 15 seconds at most, or
+YouTube would block it. A link to a channel's /videos, /streams or /shorts
+means only those. A link to a video inside a playlist means that video, or with
+--items or --all the playlist.
+
 Naming speakers, in every file given:
   omatranscribe speakers talk.md
   omatranscribe speakers talk.md talk.srt --name "Speaker 1=Ada" --name "Speaker 3=Ada"
@@ -61,8 +81,8 @@ Speech models:
   omatranscribe models remove NAME...
 A transcript downloads those it needs by itself, once (up to 995 MB).
 
-The exit code is 0 when it worked, 1 when it didn't, and 2 for a mistake in the
-command.
+The exit code is 0 when all of it worked, 1 when something didn't, and 2 for a
+mistake in the command.
 )";
 
 void print(FILE *stream, const QString &text) {
@@ -83,6 +103,48 @@ void onSignal(int) {
     [[maybe_unused]] const auto written = ::write(signalPipe[0], &byte, 1);
 }
 
+// Calls stop at the first Ctrl+C, so that it clears up before leaving.
+void onInterrupt(QObject *context, std::function<void()> stop) {
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, signalPipe) != 0)
+        return;
+    auto *notifier = new QSocketNotifier(signalPipe[1], QSocketNotifier::Read, context);
+    QObject::connect(notifier, &QSocketNotifier::activated, context, [notifier, stop = std::move(stop)] {
+        notifier->setEnabled(false);
+        stop();
+    });
+    struct sigaction action = {};
+    action.sa_handler = onSignal;
+    action.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGTERM, &action, nullptr);
+}
+
+// On a terminal one line updates in place; in a log each new text gets one.
+class ProgressLine {
+public:
+    void show(const QString &text, double progress = -1) {
+        QString line = text;
+        if (m_terminal && progress >= 0 && !line.isEmpty())
+            line += QString(" %1 %").arg(int(progress * 100));
+        if (line == m_shown)
+            return;
+        m_shown = line;
+        if (m_terminal)
+            print(stderr, "\r\033[K" + line);
+        else if (!line.isEmpty())
+            print(stderr, line + '\n');
+    }
+    // A line of its own, which stays.
+    void note(const QString &text) {
+        show({});
+        print(stderr, text + '\n');
+    }
+
+private:
+    const bool m_terminal = ::isatty(STDERR_FILENO);
+    QString m_shown;
+};
+
 QString stageText(const Job &job) {
     switch (job.stage()) {
     case Job::LookingUp:
@@ -102,12 +164,17 @@ QString stageText(const Job &job) {
     }
 }
 
+QJsonValue orNull(const QString &text) { return text.isEmpty() ? QJsonValue() : QJsonValue(text); }
+
+QJsonObject byEnding(const QStringList &paths) {
+    QJsonObject files;
+    for (const QString &path : paths)
+        files.insert(QFileInfo(path).suffix(), path);
+    return files;
+}
+
 QJsonObject resultObject(const Job &job) {
-    const auto orNull = [](const QString &text) { return text.isEmpty() ? QJsonValue() : QJsonValue(text); };
     const bool ok = job.stage() == Job::Done;
-    QJsonObject transcripts;
-    for (const QString &path : job.transcriptPaths())
-        transcripts.insert(QFileInfo(path).suffix(), path);
     QJsonArray speakers;
     const QStringList names = job.speakerNames();
     const QList<SpeakerSummary> voices = summarizeSpeakers(job.transcript());
@@ -123,13 +190,63 @@ QJsonObject resultObject(const Job &job) {
             {"url", orNull(job.video().url)},
             {"duration_seconds", double(job.video().durationMs) / 1000},
             {"language", orNull(job.language())},
-            {"transcripts", transcripts},
+            {"transcripts", byEnding(job.transcriptPaths())},
             {"speakers", speakers},
             {"media", orNull(job.mediaPath())},
             {"warnings", QJsonArray::fromStringList(job.warnings())}};
 }
 
+// The numbers in "1-10,15,20-", as the first and last of each part.
+class Items {
+public:
+    static constexpr int kNoEnd = 1 << 30;
+
+    bool read(const QString &text) {
+        static const QRegularExpression part("^\\s*(\\d{1,6})(?:\\s*(-)\\s*(\\d{1,6})?)?\\s*$");
+        for (const QString &each : text.split(',')) {
+            const QRegularExpressionMatch match = part.match(each);
+            const int from = match.captured(1).toInt();
+            const int to = match.captured(2).isEmpty() ? from : match.captured(3).isEmpty() ? kNoEnd : match.captured(3).toInt();
+            if (!match.hasMatch() || from < 1 || to < from)
+                return false;
+            m_parts << qMakePair(from, to);
+        }
+        return true;
+    }
+    bool contains(int number) const {
+        return std::any_of(m_parts.begin(), m_parts.end(),
+                           [&](const auto &part) { return number >= part.first && number <= part.second; });
+    }
+    // How much of the list has to be read for them; 0 for all.
+    int most() const {
+        int last = 0;
+        for (const auto &part : m_parts)
+            last = std::max(last, part.second);
+        return last == kNoEnd ? 0 : last;
+    }
+
+private:
+    QList<QPair<int, int>> m_parts;
+};
+
+QString obstacleText(ListedVideo::Obstacle obstacle) {
+    switch (obstacle) {
+    case ListedVideo::Live:
+        return "Still live";
+    case ListedVideo::Upcoming:
+        return "Not out yet";
+    case ListedVideo::Private:
+        return "Private or deleted";
+    case ListedVideo::Members:
+        return "Members only";
+    case ListedVideo::None:
+        break;
+    }
+    return {};
+}
+
 int runJob(const JobOptions &options, bool json);
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool json);
 
 int get(const QStringList &arguments) {
     QCommandLineParser parser;
@@ -138,6 +255,8 @@ int get(const QStringList &arguments) {
                        {"no-transcript", ""},
                        {"discard-audio", ""},
                        {"json", ""},
+                       {"items", "", "list"},
+                       {"all", ""},
                        {"output-dir", "", "dir"},
                        {"format", "", "list", "md"},
                        {"no-timestamps", ""},
@@ -148,11 +267,18 @@ int get(const QStringList &arguments) {
                        {"compatible", ""}});
     if (!parser.parse(QStringList{"get"} + arguments))
         return mistake(parser.errorText());
-    if (parser.positionalArguments().size() != 1)
-        return mistake("get takes one link");
+    const QStringList links = parser.positionalArguments();
+    if (links.isEmpty())
+        return mistake("get takes a link");
+    const bool many = parser.isSet("items") || parser.isSet("all");
+    if (many && links.size() > 1)
+        return mistake("--items and --all take one playlist or channel");
+    Items items;
+    if (many && !items.read(parser.isSet("items") ? parser.value("items") : "1-"))
+        return mistake("--items takes numbers like 1-10,15");
 
     JobOptions options;
-    options.url = parser.positionalArguments().constFirst();
+    options.url = links.constFirst();
     options.transcript = !parser.isSet("no-transcript");
     options.audio = parser.isSet("audio");
     options.video = parser.isSet("video");
@@ -181,6 +307,8 @@ int get(const QStringList &arguments) {
         return mistake("--max-resolution takes a number like 1080, or best");
     if (!options.wantsAnything())
         return mistake("--no-transcript needs --audio or --video");
+    if (many || links.size() > 1)
+        return runQueue(options, links, items, parser.isSet("json"));
     return runJob(options, parser.isSet("json"));
 }
 
@@ -189,42 +317,16 @@ int runJob(const JobOptions &options, bool json) {
     ModelStore models;
     Job job(&transcriber, &models, {});
 
-    // Ctrl+C stops the download and clears up before leaving.
-    QSocketNotifier *notifier = nullptr;
-    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, signalPipe) == 0) {
-        notifier = new QSocketNotifier(signalPipe[1], QSocketNotifier::Read, &job);
-        QObject::connect(notifier, &QSocketNotifier::activated, &job, [&job, notifier] {
-            notifier->setEnabled(false);
-            job.cancel();
-        });
-        struct sigaction action = {};
-        action.sa_handler = onSignal;
-        action.sa_flags = SA_RESTART;
-        ::sigaction(SIGINT, &action, nullptr);
-        ::sigaction(SIGTERM, &action, nullptr);
-    }
-
-    // On a terminal one line updates in place; in a log each stage gets one.
-    const bool terminal = ::isatty(STDERR_FILENO);
-    QString shown;
-    QObject::connect(&job, &Job::changed, &job, [&] {
-        QString line = stageText(job);
-        if (terminal && job.progress() >= 0 && !line.isEmpty())
-            line += QString(" %1 %").arg(int(job.progress() * 100));
-        if (line == shown)
-            return;
-        shown = line;
-        if (terminal)
-            print(stderr, "\r\033[K" + line);
-        else if (!line.isEmpty())
-            print(stderr, line + '\n');
-    });
+    onInterrupt(&job, [&job] { job.cancel(); });
+    ProgressLine line;
+    QObject::connect(&job, &Job::changed, &job, [&] { line.show(stageText(job), job.progress()); });
     QObject::connect(&job, &Job::ended, &job, [&] {
         const bool ok = job.stage() == Job::Done;
         for (const QString &warning : job.warnings())
             print(stderr, "Note: " + warning + '\n');
         if (job.stage() == Job::Failed)
-            print(stderr, "Failed: " + job.failure() + '\n');
+            print(stderr, "Failed: " + job.failure()
+                              + (job.isCollection() ? " Add --items 1-10, or --all for everything. omatranscribe list shows it.\n" : "\n"));
         else if (job.stage() == Job::Cancelled)
             print(stderr, "Stopped\n");
         if (json)
@@ -237,6 +339,200 @@ int runJob(const JobOptions &options, bool json) {
     });
     // From inside the event loop, so a job that fails at once can still end it.
     QMetaObject::invokeMethod(&job, [&job, options] { job.start(options); }, Qt::QueuedConnection);
+    return QCoreApplication::exec();
+}
+
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool json) {
+    EngineTranscriber transcriber;
+    ModelStore models;
+    Job job(&transcriber, &models, {});
+    Queue queue(&job);
+    CollectionReader reader("yt-dlp");
+    ProgressLine line;
+    QJsonArray results;
+    Collection collection;
+    onInterrupt(&job, [&] {
+        if (reader.running())
+            reader.stop();
+        else
+            queue.cancel();
+    });
+
+    const auto finish = [&](const QString &failure) {
+        line.show({});
+        if (json) {
+            const bool many = !collection.id.isEmpty();
+            const QJsonObject result{{"ok", failure.isEmpty() && queue.failed() == 0},
+                                     {"error", orNull(failure)},
+                                     {"title", orNull(collection.title)},
+                                     {"channel", orNull(collection.channel)},
+                                     {"url", orNull(collection.url)},
+                                     {"folder", many ? orNull(queue.folder()) : QJsonValue()},
+                                     {"index", orNull(queue.indexPath())},
+                                     {"videos", results}};
+            print(stdout, QString::fromUtf8(QJsonDocument(result).toJson()));
+        } else if (!queue.indexPath().isEmpty()) {
+            print(stdout, queue.indexPath() + '\n');
+        }
+        if (queue.count() > 0)
+            line.note(QString("Saved %1, %2 were already there, %3 failed")
+                          .arg(queue.saved()).arg(queue.skipped()).arg(queue.failed()));
+        if (!failure.isEmpty())
+            line.note(failure == "Stopped" ? failure : "Failed: " + failure);
+        QCoreApplication::exit(failure.isEmpty() && queue.failed() == 0 ? 0 : 1);
+    };
+    // What the list knows, for videos that never got looked up.
+    const auto entry = [&](int place, const char *status, const QString &error = {}) {
+        const ListedVideo &video = collection.videos[place];
+        return QJsonObject{{"status", status},      {"ok", error.isEmpty()},       {"error", orNull(error)},
+                           {"id", orNull(video.id)}, {"title", orNull(video.title)}, {"url", video.url}};
+    };
+
+    const auto begin = [&] {
+        QList<int> places;
+        for (int place = 0; place < collection.videos.size(); ++place) {
+            const ListedVideo &video = collection.videos[place];
+            if (links.size() == 1 && !items.contains(place + 1))
+                continue;
+            if (video.obstacle == ListedVideo::None) {
+                places << place;
+                continue;
+            }
+            const QString reason = obstacleText(video.obstacle);
+            line.note("Left out: " + video.title + " (" + reason.toLower() + ')');
+            results << entry(place, "unavailable", reason);
+        }
+        if (places.isEmpty() && results.isEmpty())
+            return finish(QString("The list has only %1 videos.").arg(collection.videos.size()));
+        queue.start(options, collection, places);
+    };
+
+    QObject::connect(&reader, &CollectionReader::grew, &job, [&] {
+        // In a log, one line that it is at it is enough.
+        line.show("Reading the list" + (::isatty(STDERR_FILENO) ? QString(": %1").arg(reader.collection().videos.size()) : QString()));
+    });
+    QObject::connect(&reader, &CollectionReader::ended, &job, [&] {
+        collection = reader.collection();
+        if (reader.stopped() || !reader.failure().isEmpty())
+            return finish(reader.stopped() ? "Stopped" : reader.failure());
+        begin();
+    });
+    const auto show = [&] {
+        if (!queue.running())
+            return;
+        const QString title = job.video().title.isEmpty() ? collection.videos.value(queue.place()).title : job.video().title;
+        const QString at = QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count());
+        if (queue.state() == Queue::Pausing)
+            line.show(at + "Waiting a moment, so the site doesn't block");
+        else if (job.running())
+            line.show(at + (title.isEmpty() ? "" : title + ": ") + stageText(job), job.progress());
+    };
+    QObject::connect(&job, &Job::changed, &job, show);
+    QObject::connect(&queue, &Queue::changed, &job, show);
+    QObject::connect(&queue, &Queue::skippedOne, &job, [&](int place, const QStringList &transcripts, const QString &media) {
+        QJsonObject result = entry(place, "present");
+        result.insert("transcripts", byEnding(transcripts));
+        result.insert("media", orNull(media));
+        results << result;
+    });
+    QObject::connect(&queue, &Queue::finishedOne, &job, [&](int place) {
+        const bool ok = job.stage() == Job::Done;
+        QJsonObject result = resultObject(job);
+        const QJsonObject listed = entry(place, ok ? "saved" : "failed");
+        for (const char *key : {"status", "id", "title", "url"})
+            if (result.value(QLatin1String(key)).isUndefined() || result.value(QLatin1String(key)).isNull())
+                result.insert(QLatin1String(key), listed.value(QLatin1String(key)));
+        results << result;
+        const QString title = result.value("title").toString(result.value("url").toString());
+        for (const QString &warning : job.warnings())
+            line.note("Note: " + title + ": " + warning);
+        if (!ok)
+            line.note("Failed: " + title + ": " + job.failure());
+        else if (!json)
+            for (const QString &path : job.transcriptPaths() + QStringList{job.mediaPath()})
+                if (!path.isEmpty())
+                    print(stdout, path + '\n');
+    });
+    QObject::connect(&queue, &Queue::ended, &job, [&] {
+        finish(queue.state() == Queue::Cancelled ? "Stopped" : queue.failure());
+    });
+
+    QMetaObject::invokeMethod(&job, [&] {
+        if (links.size() == 1) {
+            const QString url = normalizedUrl(links.constFirst());
+            return url.isEmpty() ? finish("That isn't a link.") : reader.start(url, items.most());
+        }
+        QSet<QString> known;
+        collection.sections << QString();
+        for (const QString &link : links) {
+            const QString url = normalizedUrl(link), id = youTubeId(url);
+            if (const QString key = id.isEmpty() ? link : id; !known.contains(key)) {
+                known << key;
+                // One that isn't a link fails by itself, without the others.
+                collection.videos << ListedVideo{id, {}, url.isEmpty() ? link : url, 0, 0, ListedVideo::None};
+            }
+        }
+        begin();
+    }, Qt::QueuedConnection);
+    return QCoreApplication::exec();
+}
+
+int list(const QStringList &arguments) {
+    QCommandLineParser parser;
+    parser.addOptions({{"items", "", "list", "1-"}, {"json", ""}});
+    if (!parser.parse(QStringList{"list"} + arguments))
+        return mistake(parser.errorText());
+    const QString url = normalizedUrl(parser.positionalArguments().value(0));
+    if (parser.positionalArguments().size() != 1 || url.isEmpty())
+        return mistake("list takes one link");
+    Items items;
+    if (!items.read(parser.value("items")))
+        return mistake("--items takes numbers like 1-10,15");
+
+    CollectionReader reader("yt-dlp");
+    onInterrupt(&reader, [&] { reader.stop(); });
+    const bool json = parser.isSet("json");
+    QJsonArray videos;
+    int shown = 0;
+    // A big channel takes a while, so each is shown as it comes.
+    QObject::connect(&reader, &CollectionReader::grew, &reader, [&] {
+        const Collection &collection = reader.collection();
+        for (; shown < collection.videos.size(); ++shown) {
+            const ListedVideo &video = collection.videos[shown];
+            const int number = shown + 1;
+            if (!items.contains(number))
+                continue;
+            const QString obstacle = obstacleText(video.obstacle);
+            if (json)
+                videos << QJsonObject{{"number", number},
+                                      {"id", video.id},
+                                      {"title", orNull(video.title)},
+                                      {"url", video.url},
+                                      {"duration_seconds", video.durationMs > 0 ? QJsonValue(double(video.durationMs) / 1000) : QJsonValue()},
+                                      {"section", orNull(collection.sections.value(video.section))},
+                                      {"unavailable", orNull(obstacle)}};
+            else
+                print(stdout, QStringList{QString::number(number), video.durationMs > 0 ? timestamp(video.durationMs) : "-",
+                                          video.url, video.title + (obstacle.isEmpty() ? "" : " (" + obstacle.toLower() + ')')}
+                                      .join('\t') + '\n');
+        }
+    });
+    QObject::connect(&reader, &CollectionReader::ended, &reader, [&] {
+        const Collection &collection = reader.collection();
+        const QString failure = reader.stopped() ? "Stopped" : reader.failure();
+        if (json)
+            print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", failure.isEmpty()},
+                                                                      {"error", orNull(failure)},
+                                                                      {"id", orNull(collection.id)},
+                                                                      {"title", orNull(collection.title)},
+                                                                      {"channel", orNull(collection.channel)},
+                                                                      {"url", orNull(collection.url)},
+                                                                      {"videos", videos}}).toJson()));
+        if (!failure.isEmpty())
+            print(stderr, (reader.stopped() ? "" : "Failed: ") + failure + '\n');
+        QCoreApplication::exit(failure.isEmpty() ? 0 : 1);
+    });
+    QMetaObject::invokeMethod(&reader, [&] { reader.start(url, items.most()); }, Qt::QueuedConnection);
     return QCoreApplication::exec();
 }
 
@@ -342,7 +638,7 @@ int models(const QStringList &arguments) {
 } // namespace
 
 bool isCommandLine(const QStringList &arguments) {
-    static const QStringList commands{"get", "speakers", "models", "help", "--help", "-h", "--version", "-v"};
+    static const QStringList commands{"get", "list", "speakers", "models", "help", "--help", "-h", "--version", "-v"};
     // An unknown word is a mistake to report, not a window to open.
     return !arguments.isEmpty()
         && (commands.contains(arguments[0]) || (arguments[0] != "open" && normalizedUrl(arguments[0]).isEmpty()));
@@ -352,7 +648,7 @@ int runCommandLine(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("omatranscribe");
     const QStringList arguments = app.arguments().mid(1);
-    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"speakers", speakers}, {"models", models}};
+    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"speakers", speakers}, {"models", models}};
     if (const auto command = commands.value(arguments[0])) {
         if (arguments.contains("--help") || arguments.contains("-h")) {
             print(stdout, kHelp);

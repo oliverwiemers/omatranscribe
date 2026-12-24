@@ -1,0 +1,49 @@
+#pragma once
+
+#include <QHash>
+#include <QStringList>
+
+#include "collection.h"
+#include "job.h"
+
+// What earlier runs left in a folder, by the video it is from. The folder is
+// all that is kept: whoever deletes a file gets it made again.
+class SavedFiles {
+public:
+    explicit SavedFiles(const QString &folder);
+
+    // The newest of each format, Markdown first.
+    QStringList transcripts(const ListedVideo &video) const;
+    // The video file, or else the audio.
+    QString media(const ListedVideo &video) const;
+    // The options to get what is still missing; they want nothing when all is there.
+    JobOptions missing(const JobOptions &options, const ListedVideo &video) const;
+
+    // The folder for a list, inside the one picked: the one it had before, also
+    // if the list was renamed since.
+    static QString folderFor(const QString &parent, const Collection &collection);
+
+    // A Markdown list of every transcript in the folder, in the collection's
+    // order. What isn't in it anymore follows as it was in the previous one.
+    QString index(const Collection &collection, const QString &previous) const;
+
+private:
+    struct File {
+        QString name;
+        QString ending;
+        int copy = 1;        // 2 for "… (2).md"
+        bool silent = false; // a video saved without its sound
+    };
+    struct Details {
+        QString title, published, duration;
+    };
+
+    QString idOf(const ListedVideo &video) const;
+    QString transcript(const QString &id, TranscriptFormat format) const;
+    bool hasMedia(const QString &id, const JobOptions &options) const;
+
+    QString m_folder;
+    QHash<QString, QList<File>> m_files;  // by the id in their names
+    QHash<QString, Details> m_details;    // from the Markdown transcripts
+    QHash<QString, QString> m_idsByUrl;   // some sites list other ids than their videos have
+};

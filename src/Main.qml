@@ -22,17 +22,32 @@ ApplicationWindow {
     readonly property color quiet: theme.colors.light_foreground || theme.foreground
     readonly property color wrong: theme.colors.red || theme.foreground
     readonly property bool done: backend.stage === "Done"
+    // The link leads to several videos, and these are the ones to choose from.
+    readonly property bool listShown: backend.listUrl !== "" && (backend.list.total > 0 || backend.stage === "Listing")
+    // Then the choices are made, and the list needs their place.
+    readonly property bool working: backend.running && backend.listProgress.count > 0
+    // The list below is still that of the link above it.
+    readonly property bool listed: backend.listUrl !== "" && backend.list.total > 0
+                                   && backend.isListed(urlField.text, playlistBox.visible && playlistBox.checked)
     // A short word on what just happened, gone after a moment.
     property string notice: ""
     property bool leaving: false
 
     function start() {
         if (startButton.enabled && !backend.running)
-            backend.start(urlField.text)
+            backend.start(urlField.text, playlistBox.visible && playlistBox.checked)
+    }
+    function stop() {
+        // A list that is long enough already is there to use.
+        if (backend.stage === "Listing")
+            backend.cancel()
+        else
+            stopDialog.ask(false)
     }
     function stageText() {
         switch (backend.stage) {
-        case "LookingUp": return qsTr("Looking up the video")
+        case "LookingUp": return qsTr("Looking up the link")
+        case "Pausing": return qsTr("A short pause, so that YouTube doesn't block")
         case "Downloading": return qsTr("Downloading")
         case "FetchingModel": return qsTr("Downloading the speech models, just this once")
         case "Preparing": return qsTr("Preparing the sound")
@@ -54,6 +69,25 @@ ApplicationWindow {
         if (backend.audio && backend.video)
             return qsTr("Saves the video with sound.")
         return backend.video ? qsTr("Saves the video without sound.") : qsTr("Saves only the audio.")
+    }
+    function sectionName(name) {
+        switch (name) {
+        case "videos": return qsTr("Videos")
+        case "streams": return qsTr("Live")
+        case "shorts": return qsTr("Shorts")
+        }
+        return name
+    }
+    // What came of a list, like "12 saved · 1 didn't work".
+    function summary(progress) {
+        const parts = []
+        if (progress.saved > 0)
+            parts.push(qsTr("%n saved", "", progress.saved))
+        if (progress.skipped > 0)
+            parts.push(qsTr("%n already there", "", progress.skipped))
+        if (progress.failed > 0)
+            parts.push(qsTr("%n didn't work", "", progress.failed))
+        return parts.join(" · ")
     }
     function modelName(key) {
         switch (key) {
@@ -87,14 +121,18 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.openTranscript() }
     Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openFolder() }
     Shortcut { sequence: "Ctrl+Shift+C"; onActivated: backend.copyTranscript() }
-    Shortcut { sequence: "Escape"; enabled: backend.running && !stopDialog.visible; onActivated: stopDialog.ask(false) }
+    Shortcut { sequence: "Escape"; enabled: backend.running && !stopDialog.visible; onActivated: win.stop() }
+    Shortcut { sequence: "Ctrl+R"; enabled: win.listShown && !backend.running; onActivated: backend.reload() }
+    Shortcut { sequence: "Ctrl+F"; enabled: win.listShown; onActivated: filterField.forceActiveFocus() }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+W"; onActivated: win.close() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
 
     onClosing: (close) => {
-        if (backend.running && !win.leaving) {
+        if (backend.stage === "Listing") {
+            backend.cancel()
+        } else if (backend.running && !win.leaving) {
             close.accepted = false
             stopDialog.ask(true)
         }
@@ -170,7 +208,7 @@ ApplicationWindow {
                 id: urlField
                 objectName: "urlField"
                 Layout.fillWidth: true
-                placeholderText: qsTr("Link to a video")
+                placeholderText: qsTr("Link to a video, playlist or channel")
                 text: initialUrl
                 focus: true
                 enabled: !backend.running
@@ -179,6 +217,16 @@ ApplicationWindow {
                 // A link reads left to right in every language.
                 horizontalAlignment: TextInput.AlignLeft
                 onAccepted: win.start()
+            }
+
+            // A link copied while watching a playlist means either.
+            CheckBox {
+                id: playlistBox
+                objectName: "playlistBox"
+                Layout.leftMargin: -8
+                visible: backend.isInPlaylist(urlField.text)
+                enabled: !backend.running
+                text: qsTr("The whole playlist, not just this video")
             }
 
             RowLayout {
@@ -228,7 +276,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
-                visible: backend.transcript
+                visible: backend.transcript && !win.working
                 enabled: !backend.running
 
                 Choice {
@@ -259,7 +307,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.leftMargin: -8
                 spacing: 20
-                visible: backend.transcript
+                visible: backend.transcript && !win.working
                 enabled: !backend.running
 
                 CheckBox {
@@ -294,7 +342,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
-                visible: backend.video || (backend.audio && (!backend.transcript || backend.keepAudio))
+                visible: !win.working && (backend.video || (backend.audio && (!backend.transcript || backend.keepAudio)))
                 enabled: !backend.running
 
                 Choice {
@@ -328,7 +376,7 @@ ApplicationWindow {
                 Label {
                     objectName: "folder"
                     Layout.fillWidth: true
-                    text: backend.shortPath(backend.outputDirectory)
+                    text: backend.shortPath(win.listed && backend.listFolder || backend.outputDirectory)
                     elide: Text.ElideMiddle
                 }
                 PlainButton {
@@ -344,16 +392,16 @@ ApplicationWindow {
                 AccentButton {
                     id: startButton
                     objectName: "startButton"
-                    text: qsTr("Start")
+                    text: win.listed ? qsTr("Start %n videos", "", backend.list.ticked) : qsTr("Start")
                     visible: !backend.running
-                    enabled: backend.canStart && urlField.text.trim() !== ""
+                    enabled: backend.canStart && urlField.text.trim() !== "" && (!win.listed || backend.list.ticked > 0)
                     onClicked: win.start()
                 }
                 PlainButton {
                     objectName: "stopButton"
                     text: qsTr("Stop")
                     visible: backend.running
-                    onClicked: stopDialog.ask(false)
+                    onClicked: win.stop()
                 }
                 Label {
                     objectName: "modelNotice"
@@ -372,7 +420,7 @@ ApplicationWindow {
                 Layout.topMargin: 8
                 Layout.preferredHeight: jobColumn.implicitHeight + 40
                 Layout.maximumHeight: Layout.preferredHeight
-                visible: backend.stage !== "Idle"
+                visible: !["Idle", "Listing", "Listed"].includes(backend.stage)
                 color: theme.colors.lighter_background || theme.background
                 radius: theme.radius
 
@@ -387,9 +435,11 @@ ApplicationWindow {
                     Label {
                         objectName: "jobTitle"
                         Layout.fillWidth: true
-                        visible: text !== ""
+                        // A list that ended has its name below.
+                        visible: text !== "" && (win.working || !win.listShown)
                         text: backend.title
                         textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignLeft
                         font.pixelSize: 18
                         elide: Text.ElideRight
                         maximumLineCount: 2
@@ -400,7 +450,10 @@ ApplicationWindow {
                         Label {
                             objectName: "stageText"
                             Layout.fillWidth: true
-                            text: win.stageText()
+                            text: win.working
+                                  ? qsTr("Video %1 of %2").arg(win.number(backend.listProgress.position + 1)).arg(win.number(backend.listProgress.count))
+                                    + " · " + win.stageText()
+                                  : win.stageText()
                             color: backend.stage === "Failed" ? win.wrong : win.done ? theme.accent : win.quiet
                             elide: Text.ElideRight
                         }
@@ -427,6 +480,14 @@ ApplicationWindow {
                         maximumLineCount: 6
                         elide: Text.ElideRight
                     }
+                    Label {
+                        objectName: "summary"
+                        Layout.fillWidth: true
+                        visible: text !== "" && !backend.running
+                        text: backend.listProgress.count > 0 ? win.summary(backend.listProgress) : ""
+                        color: win.quiet
+                        wrapMode: Text.Wrap
+                    }
                     Repeater {
                         model: win.done ? backend.warnings : []
                         delegate: Label {
@@ -450,13 +511,13 @@ ApplicationWindow {
                     }
                     RowLayout {
                         Layout.fillWidth: true
-                        visible: win.done
+                        visible: win.done || (!backend.running && backend.listProgress.count > 0)
                         spacing: 8
 
                         PlainButton {
                             objectName: "openButton"
-                            text: qsTr("Open transcript")
-                            visible: backend.transcriptPaths.length > 0
+                            text: backend.listProgress.count > 0 ? qsTr("Open overview") : qsTr("Open transcript")
+                            visible: backend.transcriptPaths.length > 0 || backend.listProgress.index !== ""
                             onClicked: backend.openTranscript()
                         }
                         PlainButton {
@@ -530,6 +591,240 @@ ApplicationWindow {
                 }
             }
 
+            // The videos of a playlist or channel, to pick from and then to follow.
+            Rectangle {
+                id: listCard
+                objectName: "listCard"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.topMargin: 8
+                // Seven rows and what is above them; more when the window is taller.
+                Layout.minimumHeight: listColumn.implicitHeight + 40
+                Layout.preferredHeight: listColumn.implicitHeight + 40
+                visible: win.listShown
+                color: theme.colors.lighter_background || theme.background
+                radius: theme.radius
+
+                ColumnLayout {
+                    id: listColumn
+                    anchors.fill: parent
+                    anchors.margins: 20
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Label {
+                            objectName: "listTitle"
+                            Layout.fillWidth: true
+                            text: backend.listTitle || qsTr("Loading the list")
+                            textFormat: Text.PlainText
+                            // Said outright, so that a mirrored window turns it around too.
+                            horizontalAlignment: Text.AlignLeft
+                            font.pixelSize: 18
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            text: qsTr("%n videos", "", backend.list.total)
+                            color: win.quiet
+                        }
+                        PlainButton {
+                            objectName: "reloadButton"
+                            text: qsTr("Reload")
+                            visible: !backend.running
+                            onClicked: backend.reload()
+                        }
+                    }
+                    ProgressBar {
+                        objectName: "listLoading"
+                        Layout.fillWidth: true
+                        visible: backend.stage === "Listing"
+                        indeterminate: true
+                    }
+                    RowLayout {
+                        Layout.leftMargin: -8
+                        spacing: 12
+                        visible: sections.count > 1
+                        enabled: !backend.running
+
+                        Repeater {
+                            id: sections
+                            model: backend.list.sections.length
+                            delegate: CheckBox {
+                                required property int index
+                                readonly property var details: backend.list.sections[index] || { name: "", count: 0, ticked: 0 }
+                                objectName: "section-" + details.name
+                                text: win.sectionName(details.name) + " · " + win.number(details.count)
+                                tristate: true
+                                checkState: [Qt.Unchecked, Qt.PartiallyChecked, Qt.Checked][details.ticked]
+                                nextCheckState: () => checkState === Qt.Checked ? Qt.Unchecked : Qt.Checked
+                                onClicked: {
+                                    backend.list.tickSection(index, checkState === Qt.Checked)
+                                    // Not all may be there to tick.
+                                    checkState = Qt.binding(() => [Qt.Unchecked, Qt.PartiallyChecked, Qt.Checked][details.ticked])
+                                }
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        TextField {
+                            id: filterField
+                            objectName: "filterField"
+                            Layout.fillWidth: true
+                            implicitHeight: 40
+                            topPadding: 8
+                            bottomPadding: 8
+                            placeholderText: activeFocus || text ? "" : qsTr("Filter by title")
+                            Accessible.name: qsTr("Filter by title")
+                            text: backend.list.filter
+                            selectByMouse: true
+                            onTextEdited: backend.list.filter = text
+                            onAccepted: videos.forceActiveFocus()
+                            Keys.onEscapePressed: event => {
+                                event.accepted = text !== ""
+                                backend.list.filter = ""
+                            }
+                        }
+                        Choice {
+                            objectName: "tickChoice"
+                            Layout.preferredWidth: 160
+                            enabled: !backend.running
+                            readonly property list<int> counts: [10, 25, 50, 100]
+                            model: [qsTr("All"), qsTr("None"), ...counts.map(each => qsTr("The first %1").arg(each))]
+                            currentIndex: -1
+                            displayText: qsTr("Select")
+                            Accessible.name: qsTr("Select")
+                            onActivated: index => {
+                                backend.list.tickFirst(index === 0 ? backend.list.total : index === 1 ? 0 : counts[index - 2])
+                                currentIndex = -1
+                            }
+                        }
+                    }
+                    ListView {
+                        id: videos
+                        objectName: "videos"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.leftMargin: -8
+                        Layout.rightMargin: -8
+                        implicitHeight: 7 * 36
+                        clip: true
+                        model: backend.list
+                        boundsBehavior: Flickable.StopAtBounds
+                        activeFocusOnTab: true
+                        keyNavigationEnabled: true
+                        ScrollBar.vertical: ScrollBar {}
+                        Keys.onSpacePressed: backend.list.toggle(currentIndex)
+                        Keys.onReturnPressed: win.start()
+
+                        // Follows the work along.
+                        Connections {
+                            target: backend.list
+                            function onCurrentRowChanged() {
+                                if (backend.list.currentRow >= 0)
+                                    videos.positionViewAtIndex(backend.list.currentRow, ListView.Contain)
+                            }
+                        }
+
+                        delegate: Rectangle {
+                            id: row
+                            required property int index
+                            required property string title
+                            required property string duration
+                            required property bool ticked
+                            required property int videoState
+                            required property string note
+                            // As in VideoList::State.
+                            readonly property bool open: videoState === 0 || videoState === 3
+                            readonly property bool there: videoState === 1
+                            readonly property bool working: videoState === 2
+                            readonly property bool failed: videoState === 3
+
+                            objectName: "video" + index
+                            width: ListView.view.width
+                            height: Math.max(36, texts.implicitHeight + 10)
+                            radius: Math.min(4, theme.radius)
+                            color: "transparent"
+                            border.width: videos.activeFocus && videos.currentIndex === index ? 1 : 0
+                            border.color: theme.accent
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: row.there || (row.open && !backend.running)
+                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: {
+                                    videos.currentIndex = row.index
+                                    if (row.there)
+                                        backend.openVideo(row.index)
+                                    else
+                                        backend.list.toggle(row.index)
+                                }
+                            }
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.rightMargin: 14
+                                spacing: 4
+
+                                CheckBox {
+                                    Layout.preferredWidth: 40
+                                    visible: !row.there && !row.working
+                                    enabled: row.open && !backend.running
+                                    checked: row.ticked
+                                    focusPolicy: Qt.NoFocus
+                                    Accessible.name: row.title
+                                    onClicked: backend.list.toggle(row.index)
+                                }
+                                Label {
+                                    Layout.preferredWidth: 40
+                                    visible: row.there
+                                    text: "✓"
+                                    color: theme.accent
+                                    font.bold: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                                BusyIndicator {
+                                    Layout.preferredWidth: 40
+                                    Layout.preferredHeight: 28
+                                    visible: row.working
+                                    running: visible
+                                }
+                                ColumnLayout {
+                                    id: texts
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: row.title
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignLeft
+                                        color: row.open || row.working ? theme.foreground : win.quiet
+                                        elide: Text.ElideRight
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: text !== ""
+                                        text: row.note
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignLeft
+                                        color: row.failed ? win.wrong : win.quiet
+                                        font.pixelSize: 12
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                                Label {
+                                    Layout.leftMargin: 8
+                                    text: row.there ? qsTr("Open") : row.duration
+                                    color: row.there ? theme.accent : win.quiet
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Label {
                 objectName: "notice"
                 Layout.fillWidth: true
@@ -540,7 +835,7 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
             }
 
-            Item { Layout.fillHeight: true }
+            Item { Layout.fillHeight: true; visible: !win.listShown }
 
             Label {
                 Layout.fillWidth: true
@@ -731,6 +1026,9 @@ ApplicationWindow {
                     { keys: "Ctrl+3", action: qsTr("Video on or off") },
                     { keys: "Ctrl+D", action: qsTr("Change the folder") },
                     { keys: "Ctrl+M", action: qsTr("Speech models") },
+                    { keys: "Ctrl+F", action: qsTr("Filter the list") },
+                    { keys: "Ctrl+R", action: qsTr("Reload the list") },
+                    { keys: "Space", action: qsTr("Tick a video in the list") },
                     { keys: "Ctrl+O", action: qsTr("Open transcript") },
                     { keys: "Ctrl+Shift+C", action: qsTr("Copy transcript") },
                     { keys: "Ctrl+Shift+O", action: qsTr("Open folder") },

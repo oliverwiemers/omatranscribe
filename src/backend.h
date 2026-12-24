@@ -7,13 +7,17 @@
 #include <QVariantList>
 #include <memory>
 
+#include "collection.h"
 #include "job.h"
+#include "queue.h"
 #include "speakernames.h"
+#include "videolist.h"
 
 class FolderPicker;
 class ModelStore;
 
-// What the window shows and does: the choices, and the one job at a time.
+// What the window shows and does: the choices, and one link at a time, which
+// leads to a video or to a list of them.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool transcript READ transcript WRITE setTranscript NOTIFY optionsChanged)
@@ -32,6 +36,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString outputDirectory READ outputDirectory NOTIFY optionsChanged)
     Q_PROPERTY(bool running READ running NOTIFY jobChanged)
     // One word per Job::Stage, which the window puts into the user's language.
+    // With a list there are also Listing, Listed, and Pausing between two videos.
     Q_PROPERTY(QString stage READ stage NOTIFY jobChanged)
     Q_PROPERTY(double progress READ progress NOTIFY jobChanged)
     Q_PROPERTY(QString title READ title NOTIFY jobChanged)
@@ -39,6 +44,15 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList warnings READ warnings NOTIFY jobChanged)
     Q_PROPERTY(QStringList transcriptPaths READ transcriptPaths NOTIFY jobChanged)
     Q_PROPERTY(QString mediaPath READ mediaPath NOTIFY jobChanged)
+    // The list a playlist or channel led to; its url is empty when there is none.
+    Q_PROPERTY(VideoList *list READ list CONSTANT)
+    Q_PROPERTY(QString listUrl READ listUrl NOTIFY listChanged)
+    Q_PROPERTY(QString listTitle READ listTitle NOTIFY listChanged)
+    // Where its videos go, inside the output directory.
+    Q_PROPERTY(QString listFolder READ listFolder NOTIFY listChanged)
+    // How the list is getting on, as { position, count, saved, skipped, failed, index };
+    // the count is 0 before it was started.
+    Q_PROPERTY(QVariantMap listProgress READ listProgress NOTIFY jobChanged)
     // The voices in the transcript, as { name, share, sample }.
     Q_PROPERTY(QVariantList voices READ voices NOTIFY voicesChanged)
     // The speech models, as { key, megabytes, present, downloading }.
@@ -80,21 +94,35 @@ public:
     void setMaxResolution(int resolution);
     void setCompatible(bool on);
 
-    bool running() const { return m_job.running(); }
+    bool running() const { return m_job.running() || m_queue.running() || m_reader.running(); }
     QString stage() const;
-    double progress() const { return m_job.progress(); }
-    QString title() const { return m_job.video().title; }
-    QString failure() const { return m_job.failure(); }
-    QStringList warnings() const { return m_job.warnings(); }
-    QStringList transcriptPaths() const { return m_job.transcriptPaths(); }
-    QString mediaPath() const { return m_job.mediaPath(); }
+    double progress() const { return m_queue.state() == Queue::Pausing ? -1 : m_job.progress(); }
+    QString title() const;
+    QString failure() const;
+    // These are about a single video; a list has its folder instead.
+    QStringList warnings() const { return listed() ? QStringList() : m_job.warnings(); }
+    QStringList transcriptPaths() const { return listed() ? QStringList() : m_job.transcriptPaths(); }
+    QString mediaPath() const { return listed() ? QString() : m_job.mediaPath(); }
+    VideoList *list() { return &m_list; }
+    QString listUrl() const { return m_listUrl; }
+    QString listTitle() const { return m_reader.collection().title; }
+    QString listFolder() const { return m_listFolder; }
+    QVariantMap listProgress() const;
     QVariantList voices() const;
     QVariantList models() const;
     double modelProgress() const;
     int missingMegabytes() const;
 
-    Q_INVOKABLE void start(const QString &url);
-    Q_INVOKABLE void cancel() { m_job.cancel(); }
+    // Starts what is ticked if the link's list is already here, or else looks
+    // the link up. playlist is for one that isInPlaylist(): all of it is meant.
+    Q_INVOKABLE void start(const QString &link, bool playlist = false);
+    Q_INVOKABLE bool isListed(const QString &link, bool playlist) const;
+    Q_INVOKABLE static bool isInPlaylist(const QString &link);
+    // Reads the list again, to see what is new.
+    Q_INVOKABLE void reload();
+    Q_INVOKABLE void cancel();
+    // The transcript, or else the media, of a video in the list.
+    Q_INVOKABLE void openVideo(int row);
     Q_INVOKABLE void chooseFolder();
     // Names a voice in the files; two with one name become one.
     Q_INVOKABLE void nameVoice(int index, const QString &name);
@@ -110,6 +138,7 @@ public:
 signals:
     void optionsChanged();
     void jobChanged();
+    void listChanged();
     void voicesChanged();
     void modelsChanged();
     void modelProgressChanged();
@@ -118,6 +147,11 @@ signals:
     void problem(const QString &message);
 
 private:
+    bool listed() const { return !m_listUrl.isEmpty(); }
+    void readList(const QString &url);
+    void compareList();
+    // Everything asked for has come to an end, one way or the other.
+    void ended();
     void announce();
     void setFormat(TranscriptFormat format, bool on);
     // Changes a choice and remembers it for the next time.
@@ -128,6 +162,12 @@ private:
     FolderPicker *m_picker;
     JobOptions m_options;
     Job m_job;
+    Queue m_queue;
+    CollectionReader m_reader;
+    VideoList m_list;
+    QString m_listUrl, m_listFolder;
+    // The list is for a link that led to a single video too.
+    bool m_listOnRequest = false;
     SpeakerNames m_names;
     QList<SpeakerSummary> m_voices;
     // Keeps the app alive while a job runs on after its window closed.

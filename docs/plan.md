@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 22.12.2026. Status: Etappen 1 bis 3 sind fertig.
+Stand: 24.12.2026. Status: Etappen 1 bis 4 sind fertig.
 
 ## Ziel
 
@@ -59,7 +59,21 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 - Dasselbe Video in einer anderen Auflösung landet als eigene Datei daneben.
 - Die eigene yt-dlp-Konfiguration wird nicht gelesen, weil sie Namen und Formate ändern könnte. Die JavaScript-Laufzeit gibt die App deshalb selbst an.
 - Vorhandene Dateien werden wiederverwendet statt ersetzt. Ein neues Transkript bekommt einen Zähler, falls das alte bearbeitet wurde.
-- Playlists und Kanäle: erst die Liste laden und anzeigen, dann auswählen und starten. Bereits Geladenes wird übersprungen, ein Abbruch lässt sich fortsetzen.
+- Vorhandene Dateien erkennt die App an der ID im Namen, nicht am Titel: YouTube zeigt dasselbe Video mit wechselnden Titeln (beim Testen innerhalb von Minuten gesehen).
+
+### Playlists und Kanäle
+
+- Erst wird die Liste geladen, dann ausgewählt und gestartet. Die Liste füllt sich beim Laden: Ein Kanal mit 5.371 Videos (TED) braucht 55 s, die ersten 100 Videos sind nach 2 s da. "Stoppen" behält, was schon geladen ist.
+- Ein Kanal besteht aus Videos, Live und Shorts. Angehakt sind zu Beginn nur die Videos, bei einer Playlist alle.
+- Auswahl: einzeln, pro Bereich, nach Titel gefiltert, oder die ersten 10 bis 100. Kanäle beginnen mit dem neuesten Video.
+- Jede Liste bekommt einen eigenen Ordner, z. B. `Blender Studio [@BlenderStudio]`, mit einer `index.md`. Er wird an der ID wiedererkannt, auch wenn die Playlist umbenannt wurde.
+- Was gespeichert ist, steht nirgends extra: Der Ordner selbst ist die Liste. Fehlt etwas, wird genau das nachgeholt. Dadurch setzt ein neuer Start fort, und bei einem Kanal kommen nur neue Videos dazu.
+- Ein Fehler bei einem Video hält die übrigen nicht auf. Das Video bleibt angehakt, für einen zweiten Versuch.
+- Die Warteschlange hält an, wenn YouTube sperrt, das Netz fehlt, die Platte voll ist oder fünf Videos hintereinander scheitern.
+- Pausen: Die ersten 20 Videos laufen ohne, danach beginnt höchstens alle 15 s eines (240 pro Stunde, das Limit liegt bei etwa 300).
+- Laufende und angekündigte Livestreams sowie Videos nur für Mitglieder sind in der Liste gesperrt.
+- Ein Link wie `watch?v=…&list=…` meint das Video. Ein Haken macht daraus die ganze Playlist.
+- In der Kommandozeile braucht eine Liste `--items 1-20` oder `--all`, damit niemand versehentlich Tausende Videos lädt. `omatranscribe list` zeigt sie vorher.
 
 ### Transkription: transcribe.cpp
 
@@ -133,7 +147,7 @@ Die Antwort als eigener Absatz.
 - Ohne Sprechererkennung beginnt jeder Absatz mit seinem Zeitstempel. Absätze enden an Satzenden, nach Pausen oder ab etwa 400 Zeichen.
 - TXT: derselbe Text ohne Markdown und ohne Metadaten-Block, Sprecher als `Sprecher 1: …`.
 - SRT: höchstens 84 Zeichen und 7 Sekunden pro Untertitel, der Sprecher steht nur beim Wechsel davor. Immer mit Zeitstempeln, weil das Format sie verlangt. Der Schalter gilt nur für Markdown und TXT.
-- Playlists und Kanäle: eine Datei pro Video und eine `index.md` mit Links.
+- Playlists und Kanäle: eine Datei pro Video und eine `index.md` mit Titel, Datum und Dauer in der Reihenfolge der Liste. Sie wird nach jedem Lauf neu geschrieben und enthält alle Transkripte im Ordner, auch die aus früheren Läufen.
 
 ### Browser-Cookies
 
@@ -154,6 +168,9 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 - Die Sprechererkennung ist die größte Schwachstelle für die Qualität der Transkripte.
 - Nennt YouTube die falsche Sprache, übersetzt Whisper schlecht, statt mitzuschreiben. In der Kommandozeile hilft `--language`, im Fenster lässt sich die Sprache noch nicht wählen.
 - Beginnt eine Aufnahme mitten im Satz, lässt Whisper streckenweise Satzzeichen weg. Den vorherigen Text als Kontext mitzugeben hilft nicht: Es erfindet dann Wörter (16 % statt 8,6 % Abweichung zu Parakeet).
+- Sprecher lassen sich im Fenster nur nach einem einzelnen Video benennen. Bei Listen geht das bisher nur mit `omatranscribe speakers`.
+- Von YouTube erfundene Mixe (`list=RD…`) kann yt-dlp nicht als Liste lesen, dort gibt es nur das einzelne Video.
+- Die Videos einer Liste laufen nacheinander. Während eines transkribiert wird, könnte das nächste schon laden. Das spart bei langen Listen Zeit, macht das Stoppen und die Anzeige aber deutlich komplizierter.
 - YouTube tauscht Cookies in offenen Tabs regelmäßig aus, eine erkannte Anmeldung kann also trotzdem abgelaufen sein.
 
 ## Etappen
@@ -161,7 +178,7 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 1. **Machbarkeit:** erledigt am 22.12.2026, Ergebnisse stehen oben.
 2. **Kern:** erledigt am 22.12.2026. Einzelnes Video, drei Schalter, Whisper turbo mit einmaligem Modell-Download, Markdown-Export, Kommandozeile. Das Testvideo (21:42) braucht vom Link bis zum Transkript 28 Sekunden.
 3. **Ausbau:** erledigt am 22.12.2026. Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und "Läuft auf jedem Gerät". Das Testvideo (21:42) braucht mit Sprechern 31 s (Whisper) oder 22 s (Parakeet) ab Link.
-4. **Mengen:** Playlists und Kanäle mit Auswahl, Warteschlange und Fortsetzen.
+4. **Mengen:** erledigt am 24.12.2026. Playlists und Kanäle mit Auswahl, Warteschlange, Fortsetzen, Pausen und Übersicht. Fünf Folgen einer echten Playlist (zusammen 62 Minuten) brauchen vom Link bis zu Transkripten mit Sprechern 86 s.
 5. **Cookies:** Browser-Erkennung, Dropdown, Prüfung der Anmeldung, Pausen. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** Theme, Sprachen, Tests, Paket.
 7. **Lokale Dateien:** eigene Audio- und Videodateien transkribieren, per Dateiauswahl, Hineinziehen und Kommandozeile. Setzt nur Etappe 3 voraus und kann vorgezogen werden.

@@ -34,4 +34,6 @@ Probe readProbe(const QByteArray &json);
 QString normalizedUrl(const QString &text);
 
 // "Title [id]", safe as a file name.
-QString fileBaseName(const VideoInfo &video);
+QString fileBaseName(const QString &title, const QString &id);
+// The id as it is in there.
+QString fileId(const QString &id);
