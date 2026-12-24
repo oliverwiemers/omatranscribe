@@ -7,4 +7,6 @@ Exec=omatranscribe open %u
 Icon=omatranscribe
 Terminal=false
 Categories=AudioVideo;Audio;
+Keywords=YouTube;Video;Transcript;Whisper;Subtitles;Download;
+Keywords[de]=YouTube;Video;Transkript;Whisper;Untertitel;Herunterladen;
 StartupWMClass=omatranscribe

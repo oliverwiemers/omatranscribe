@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 24.12.2026. Status: Etappen 1 bis 5 sind fertig, dazu die Wünsche aus dem ersten großen Durchgang.
+Stand: 24.12.2026. Status: Etappen 1 bis 6 sind fertig.
 
 ## Ziel
 
@@ -153,6 +153,18 @@ Die Antwort als eigener Absatz.
 - SRT: höchstens 84 Zeichen und 7 Sekunden pro Untertitel, der Sprecher steht nur beim Wechsel davor. Immer mit Zeitstempeln, weil das Format sie verlangt. Der Schalter gilt nur für Markdown und TXT.
 - Playlists und Kanäle: eine Datei pro Video und eine `index.md` mit Titel, Datum und Dauer in der Reihenfolge der Liste. Sie wird nach jedem Lauf neu geschrieben und enthält alle Transkripte im Ordner, auch die aus früheren Läufen.
 
+### Aussehen und Sprachen
+
+- Das Fenster folgt Theme, Ecken und Sprache von Omarchy, auch während es offen ist.
+- Einige der 24 Themes haben Farben, die als Text kaum lesbar sind: Gelb auf Catppuccin Latte kommt auf ein Kontrastverhältnis von 2:1, Rot auf Miasma ebenso. Die App dunkelt solche Farben für Text ab oder hellt sie auf, gerade so weit, dass 4,5:1 erreicht sind.
+- Übersetzt sind Englisch und Deutsch. Die übrigen 48 Sprachen von Omarchy brauchen je eine Datei mit rund 150 Texten. Die Anordnung von rechts nach links funktioniert.
+
+### Paket
+
+- Das Rezept liegt in `package/PKGBUILD`, anders als bei Omarchys eigenen Apps, deren Rezepte in `omarchy-pkgs` stehen: Dieses Repo ist privat. Es ist zugleich die Liste der Abhängigkeiten für die Tests auf GitHub.
+- `bin/package` baut es aus dem letzten Commit. Das Rezept selbst ist schon das für eine Veröffentlichung, dann fehlen nur ein Release und dessen Prüfsumme.
+- transcribe.cpp wird als fertiger Build in `/usr/lib/omatranscribe` mitgeliefert, die Modelle nicht.
+
 ### Browser-Cookies
 
 - Das Dropdown neben dem Link zeigt die Browser-Profile mit YouTube-Anmeldung. Standard ist "Ohne Anmeldung". Die Wahl wird nicht gemerkt, damit das Konto nie unbeabsichtigt benutzt wird.
@@ -188,7 +200,7 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 3. **Ausbau:** erledigt am 22.12.2026. Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und "Läuft auf jedem Gerät". Das Testvideo (21:42) braucht mit Sprechern 31 s (Whisper) oder 22 s (Parakeet) ab Link.
 4. **Mengen:** erledigt am 24.12.2026. Playlists und Kanäle mit Auswahl, Warteschlange, Fortsetzen, Pausen und Übersicht. Fünf Folgen einer echten Playlist (zusammen 62 Minuten) brauchen vom Link bis zu Transkripten mit Sprechern 86 s.
 5. **Cookies:** erledigt am 24.12.2026. Dropdown mit den angemeldeten Browsern, Prüfung der Anmeldung, eigene Pausen, `--browser` und `omatranscribe browsers`. "Später ansehen", die Abos und ein altersbeschränktes Video funktionieren damit. `python-secretstorage` wird Paketabhängigkeit.
-6. **Feinschliff:** Theme, Sprachen, Tests, Paket.
+6. **Feinschliff:** erledigt am 24.12.2026. Gesamtfortschritt, Sortierung, Sprachwahl und Sprecher in Listen, lesbare Farben in allen Themes, Skill für Agenten (`omatranscribe skill install`) und ein pacman-Paket (`bin/package`).
 7. **Lokale Dateien:** eigene Audio- und Videodateien transkribieren, per Dateiauswahl, Hineinziehen und Kommandozeile. Setzt nur Etappe 3 voraus und kann vorgezogen werden.
 
 ## Entscheidungen (22.12.2026)

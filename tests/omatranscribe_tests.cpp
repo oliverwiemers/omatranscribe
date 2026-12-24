@@ -2155,6 +2155,49 @@ private slots:
         QCOMPARE(run({dir.filePath("none.md"), "--main", "Ada"}), 1);
     }
 
+    void commandLineInstallsItsSkill() {
+        QTemporaryDir home;
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("HOME", home.path());
+        process.setProcessEnvironment(environment);
+        auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, QStringList{"skill"} + arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        QCOMPARE(run({}), 0);
+        const QByteArray text = process.readAllStandardOutput();
+        QVERIFY(text.startsWith("---\nname: omatranscribe\n"));
+        QCOMPARE(run({"remove"}), 2);
+
+        const QString file = home.filePath(".agents/skills/omatranscribe/SKILL.md"), link = home.filePath(".claude/skills/omatranscribe");
+        QCOMPARE(run({"install"}), 0);
+        QCOMPARE(read(file), text);
+        QVERIFY(!QFileInfo::exists(home.filePath(".claude"))); // someone without Claude Code
+        // With it, linked there, and once more after an update.
+        QVERIFY(QDir(home.path()).mkdir(".claude") && write(file, "old"));
+        for (int time = 0; time < 2; ++time) {
+            QCOMPARE(run({"install"}), 0);
+            QCOMPARE(process.readAllStandardOutput(), (file + '\n' + link + '\n').toUtf8());
+            QCOMPARE(read(link + "/SKILL.md"), text);
+        }
+        // Another skill of that name isn't replaced.
+        QVERIFY(QFile::remove(link) && QDir(home.path()).mkpath(".claude/skills/omatranscribe"));
+        QCOMPARE(run({"install"}), 1);
+        QVERIFY(process.readAllStandardError().contains("left alone"));
+
+        // What it tells agents to type exists.
+        QProcess help;
+        help.start(OMATRANSCRIBE_BINARY, {"--help"});
+        QVERIFY(help.waitForFinished(15000));
+        const QByteArray usage = help.readAllStandardOutput();
+        static const QRegularExpression option("--[a-z][a-z-]+");
+        for (auto it = option.globalMatch(QString::fromUtf8(text)); it.hasNext();) {
+            const QByteArray name = it.next().captured().toUtf8();
+            QVERIFY2(usage.contains(name) || name == "--help", name.constData());
+        }
+    }
+
     void commandLineManagesModels() {
         QTemporaryDir dir;
         QProcess process;
@@ -2205,6 +2248,36 @@ private slots:
         QCOMPARE(theme.foreground(), QColor("#202020"));
         QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
         QVERIFY(theme.light());
+    }
+
+    void themeKeepsTextReadable() {
+        // Light paper with a yellow and a red made for blocks of color, and a
+        // dark theme with colors that need nothing.
+        const auto luminance = [](const QColor &color) {
+            const auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+            return .2126 * linear(color.redF()) + .7152 * linear(color.greenF()) + .0722 * linear(color.blueF());
+        };
+        const auto contrast = [&](const QColor &a, const QColor &b) {
+            const double one = luminance(a), other = luminance(b);
+            return (std::max(one, other) + .05) / (std::min(one, other) + .05);
+        };
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("light/theme") && QDir(dir.path()).mkpath("dark/theme"));
+        QVERIFY(write(dir.filePath("light/theme/colors.toml"),
+                      "background = \"#eff1f5\"\nforeground = \"#4c4f69\"\nlighter_background = \"#dce0e8\"\n"
+                      "light_foreground = \"#5c5f77\"\naccent = \"#1e66f5\"\nred = \"#d20f39\"\nyellow = \"#df8e1d\"\n"));
+        QVERIFY(write(dir.filePath("dark/theme/colors.toml"),
+                      "background = \"#101010\"\nforeground = \"#eeeeee\"\naccent = \"#88ccff\"\nred = \"#ff9999\"\n"));
+        const Theme light(dir.filePath("light")), dark(dir.filePath("dark"));
+        const QColor card = light.colors().value("lighter_background").value<QColor>();
+        QVERIFY(contrast(light.colors().value("yellow").value<QColor>(), card) < 3);
+        for (const QColor &text : {light.quietText(), light.accentText(), light.failureText(), light.warningText()})
+            QVERIFY2(contrast(text, card) >= 4.4 && contrast(text, light.background()) >= 4.4, qPrintable(text.name()));
+        // It stays a yellow, no more changed than it takes.
+        QVERIFY(light.warningText().red() > light.warningText().blue() + 30);
+        QCOMPARE(dark.accentText(), dark.accent());
+        QCOMPARE(dark.failureText(), QColor("#ff9999"));
+        QCOMPARE(dark.quietText(), dark.foreground()); // which that theme doesn't name
     }
 
     void themeAsksHyprlandAgainOnlyWhenItReloads() {

@@ -47,6 +47,14 @@ None of these need a display. `get` prints the path of each file it saved, or on
 
 A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked.
 
+### For agents
+
+```bash
+omatranscribe skill install
+```
+
+This puts a short [skill](src/skill.md) into `~/.agents/skills`, and links it for Claude Code, so that a coding agent knows by itself how to use all of this. Run it again after an update.
+
 An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`. `--main` names whoever says at least twice as much as any other speaker of a transcript, unless they have a name already.
 
 ## YouTube login
@@ -89,6 +97,17 @@ The language comes from the video's details, or is detected. Where those are wro
 | Ctrl+Shift+O | Open the folder |
 | F1 | Show the shortcuts |
 | Ctrl+Q | Quit; a running job can go on in the background |
+
+## Install
+
+```bash
+bin/package                                       # builds and tests the package
+sudo pacman -U build/package/omatranscribe-*.pkg.tar.zst
+```
+
+The package brings everything the app needs along; the speech models come later, by the app itself. If you tried the app from `~/.local` before, remove that copy with `xargs rm < build/install_manifest.txt`, or it hides the installed one.
+
+The window follows the Omarchy theme and language. It speaks English and German; another language is one more file like [de.json](src/i18n/de.json).
 
 ## Build
 

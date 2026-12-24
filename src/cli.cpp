@@ -36,6 +36,8 @@ Usage:
   omatranscribe browsers            Show the browsers that are signed in to YouTube
   omatranscribe speakers FILE...    List or name the speakers in transcripts
   omatranscribe models              List, download or remove the speech models
+  omatranscribe skill [install]     Print the skill that shows coding agents how to
+                                    use this, or install it for them
 
 Options for get:
   --video               Save the video too
@@ -690,6 +692,43 @@ int speakers(const QStringList &arguments) {
     return 0;
 }
 
+// One copy for every agent that looks in ~/.agents, linked for Claude Code, as
+// Hype does it.
+int skill(const QStringList &arguments) {
+    QFile bundled(":/skill.md");
+    if (!bundled.open(QIODevice::ReadOnly))
+        return 1;
+    const QString text = QString::fromUtf8(bundled.readAll());
+    if (arguments.isEmpty()) {
+        print(stdout, text);
+        return 0;
+    }
+    if (arguments != QStringList{"install"})
+        return mistake("skill takes nothing, or install");
+    const auto fail = [](const QString &problem) {
+        print(stderr, "Failed: " + problem + '\n');
+        return 1;
+    };
+    const QDir home = QDir::home();
+    const QString folder = home.filePath(".agents/skills/omatranscribe"), path = folder + "/SKILL.md";
+    if (!home.mkpath(folder))
+        return fail("can't create " + folder);
+    if (const QString problem = writeText(path, text); !problem.isEmpty())
+        return fail(path + ": " + problem);
+    print(stdout, path + '\n');
+    if (!home.exists(".claude"))
+        return 0;
+    const QString link = home.filePath(".claude/skills/omatranscribe"), target = "../../.agents/skills/omatranscribe";
+    const QFileInfo existing(link);
+    // Someone's own skill of that name stays.
+    if (existing.isSymLink() ? QFile::symLinkTarget(link) != folder : existing.exists())
+        return fail(link + " is something else, so it was left alone");
+    if (!existing.isSymLink() && !(home.mkpath(".claude/skills") && QFile::link(target, link)))
+        return fail("can't create " + link);
+    print(stdout, link + '\n');
+    return 0;
+}
+
 int models(const QStringList &arguments) {
     ModelStore store;
     const QString action = arguments.value(0);
@@ -738,7 +777,7 @@ int models(const QStringList &arguments) {
 } // namespace
 
 bool isCommandLine(const QStringList &arguments) {
-    static const QStringList commands{"get", "list", "browsers", "speakers", "models", "help", "--help", "-h", "--version", "-v"};
+    static const QStringList commands{"get", "list", "browsers", "speakers", "models", "skill", "help", "--help", "-h", "--version", "-v"};
     // An unknown word is a mistake to report, not a window to open.
     return !arguments.isEmpty()
         && (commands.contains(arguments[0]) || (arguments[0] != "open" && normalizedUrl(arguments[0]).isEmpty()));
@@ -748,7 +787,8 @@ int runCommandLine(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("omatranscribe");
     const QStringList arguments = app.arguments().mid(1);
-    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"browsers", browsers}, {"speakers", speakers}, {"models", models}};
+    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"browsers", browsers}, {"speakers", speakers}, {"models", models},
+                                                                             {"skill", skill}};
     if (const auto command = commands.value(arguments[0])) {
         if (arguments.contains("--help") || arguments.contains("-h")) {
             print(stdout, kHelp);

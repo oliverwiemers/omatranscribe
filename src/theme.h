@@ -17,6 +17,12 @@ class Theme : public QObject {
     Q_PROPERTY(QColor accentForeground READ accentForeground NOTIFY changed)
     Q_PROPERTY(QColor background READ background NOTIFY changed)
     Q_PROPERTY(QColor foreground READ foreground NOTIFY changed)
+    // For text on the background and on cards, where the palette's own colors
+    // can be too faint: quieter than the rest, to click, a failure, a warning.
+    Q_PROPERTY(QColor quietText READ quietText NOTIFY changed)
+    Q_PROPERTY(QColor accentText READ accentText NOTIFY changed)
+    Q_PROPERTY(QColor failureText READ failureText NOTIFY changed)
+    Q_PROPERTY(QColor warningText READ warningText NOTIFY changed)
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
@@ -31,6 +37,10 @@ public:
     QColor accentForeground() const;
     QColor background() const { return color("background"); }
     QColor foreground() const { return color("foreground"); }
+    QColor quietText() const { return readable("light_foreground"); }
+    QColor accentText() const { return readable("accent"); }
+    QColor failureText() const { return readable("red"); }
+    QColor warningText() const { return readable("yellow"); }
     QVariantMap colors() const;
     bool light() const { return m_light; }
     int radius() const { return m_radius; }
@@ -46,6 +56,7 @@ signals:
 
 private:
     QColor color(const QString &key) const;
+    QColor readable(const QString &key) const;
     void reload();
     void refreshRounding();
 

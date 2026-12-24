@@ -19,8 +19,6 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-    readonly property color quiet: theme.colors.light_foreground || theme.foreground
-    readonly property color wrong: theme.colors.red || theme.foreground
     readonly property bool done: backend.stage === "Done"
     // The link leads to several videos, and these are the ones to choose from.
     readonly property bool listShown: backend.listUrl !== "" && (backend.list.total > 0 || backend.stage === "Listing")
@@ -199,7 +197,7 @@ ApplicationWindow {
     component PlainButton: Button {
         flat: true
         Material.roundedScale: theme.radius
-        Material.foreground: theme.accent
+        Material.foreground: theme.accentText
     }
 
     component Choice: ComboBox {
@@ -225,7 +223,6 @@ ApplicationWindow {
     component VoiceNames: ColumnLayout {
         id: voiceNames
         property bool shown: true
-        readonly property color quiet: theme.colors.light_foreground || theme.foreground
         Layout.fillWidth: true
         visible: voices.count > 0
         spacing: 10
@@ -234,7 +231,7 @@ ApplicationWindow {
             objectName: "voicesHint"
             Layout.fillWidth: true
             text: qsTr("Name the speakers. Two with the same name become one.")
-            color: voiceNames.quiet
+            color: theme.quietText
             wrapMode: Text.Wrap
         }
         Repeater {
@@ -270,13 +267,13 @@ ApplicationWindow {
                     Layout.preferredWidth: 40
                     horizontalAlignment: Text.AlignRight
                     text: qsTr("%1%").arg(Math.round(voice.details.share * 100).toLocaleString(Qt.locale(translator.language), 'f', 0))
-                    color: voiceNames.quiet
+                    color: theme.quietText
                 }
                 Label {
                     Layout.fillWidth: true
                     text: voice.details.sample
                     textFormat: Text.PlainText
-                    color: voiceNames.quiet
+                    color: theme.quietText
                     elide: Text.ElideRight
                 }
             }
@@ -347,7 +344,7 @@ ApplicationWindow {
                 visible: text !== "" && !win.working
                 text: win.loginNote()
                 textFormat: Text.PlainText
-                color: backend.loginState === "Bad" ? win.wrong : win.quiet
+                color: backend.loginState === "Bad" ? theme.failureText : theme.quietText
                 wrapMode: Text.Wrap
             }
 
@@ -402,7 +399,7 @@ ApplicationWindow {
                 objectName: "resultText"
                 Layout.fillWidth: true
                 text: win.resultText()
-                color: win.quiet
+                color: theme.quietText
                 wrapMode: Text.Wrap
             }
 
@@ -527,7 +524,7 @@ ApplicationWindow {
                 spacing: 8
                 enabled: !backend.running
 
-                Label { text: qsTr("Save to"); color: win.quiet }
+                Label { text: qsTr("Save to"); color: theme.quietText }
                 Label {
                     objectName: "folder"
                     Layout.fillWidth: true
@@ -563,7 +560,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     visible: backend.missingMegabytes > 0 && !backend.running
                     text: qsTr("Downloads the speech models first, once (%1 MB).").arg(win.number(backend.missingMegabytes))
-                    color: win.quiet
+                    color: theme.quietText
                     wrapMode: Text.Wrap
                 }
             }
@@ -602,7 +599,7 @@ ApplicationWindow {
                             objectName: "totalLeft"
                             text: qsTr("%1%").arg(win.number(Math.floor(totalProgress.value * 100)))
                                   + (backend.listProgress.left >= 0 ? " · " + win.timeLeft(backend.listProgress.left) : "")
-                            color: win.quiet
+                            color: theme.quietText
                         }
                     }
                     ProgressBar {
@@ -632,13 +629,13 @@ ApplicationWindow {
                             objectName: "stageText"
                             Layout.fillWidth: true
                             text: win.stageText()
-                            color: backend.stage === "Failed" ? win.wrong : win.done ? theme.accent : win.quiet
+                            color: backend.stage === "Failed" ? theme.failureText : win.done ? theme.accentText : theme.quietText
                             elide: Text.ElideRight
                         }
                         Label {
                             visible: backend.running && backend.progress >= 0
                             text: qsTr("%1%").arg(win.number(Math.floor(backend.progress * 100)))
-                            color: win.quiet
+                            color: theme.quietText
                         }
                     }
                     ProgressBar {
@@ -663,7 +660,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         visible: text !== "" && !backend.running
                         text: backend.listProgress.count > 0 ? win.summary(backend.listProgress) : ""
-                        color: win.quiet
+                        color: theme.quietText
                         wrapMode: Text.Wrap
                     }
                     Repeater {
@@ -672,7 +669,7 @@ ApplicationWindow {
                             required property string modelData
                             Layout.fillWidth: true
                             text: modelData
-                            color: theme.colors.yellow || theme.foreground
+                            color: theme.warningText
                             wrapMode: Text.Wrap
                         }
                     }
@@ -683,7 +680,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             text: win.fileName(modelData)
                             textFormat: Text.PlainText
-                            color: win.quiet
+                            color: theme.quietText
                             elide: Text.ElideMiddle
                         }
                     }
@@ -753,7 +750,7 @@ ApplicationWindow {
                         }
                         Label {
                             text: qsTr("%Ln videos", "", backend.list.total)
-                            color: win.quiet
+                            color: theme.quietText
                         }
                         PlainButton {
                             objectName: "reloadButton"
@@ -873,7 +870,7 @@ ApplicationWindow {
                             anchors.fill: parent
                             visible: videos.count === 0 && backend.list.total > 0
                             text: backend.list.filter ? qsTr("No video goes by that title.") : qsTr("All of these videos are finished.")
-                            color: win.quiet
+                            color: theme.quietText
                             wrapMode: Text.Wrap
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
@@ -943,7 +940,7 @@ ApplicationWindow {
                                     Layout.preferredWidth: 40
                                     visible: row.there
                                     text: "✓"
-                                    color: theme.accent
+                                    color: theme.accentText
                                     font.bold: true
                                     horizontalAlignment: Text.AlignHCenter
                                 }
@@ -962,7 +959,7 @@ ApplicationWindow {
                                         text: row.title
                                         textFormat: Text.PlainText
                                         horizontalAlignment: Text.AlignLeft
-                                        color: row.open || row.working ? theme.foreground : win.quiet
+                                        color: row.open || row.working ? theme.foreground : theme.quietText
                                         elide: Text.ElideRight
                                     }
                                     Label {
@@ -971,7 +968,7 @@ ApplicationWindow {
                                         text: row.note
                                         textFormat: Text.PlainText
                                         horizontalAlignment: Text.AlignLeft
-                                        color: row.failed ? win.wrong : win.quiet
+                                        color: row.failed ? theme.failureText : theme.quietText
                                         font.pixelSize: 12
                                         elide: Text.ElideRight
                                     }
@@ -981,7 +978,7 @@ ApplicationWindow {
                                     Layout.leftMargin: 8
                                     visible: row.there && row.speakers > 1
                                     text: qsTr("Speakers")
-                                    color: theme.accent
+                                    color: theme.accentText
                                     Accessible.role: Accessible.Button
                                     Accessible.onPressAction: voicesDialog.show(row.index)
                                     MouseArea {
@@ -997,7 +994,7 @@ ApplicationWindow {
                                 Label {
                                     Layout.leftMargin: row.there && row.speakers > 1 ? 12 : 8
                                     text: row.there ? qsTr("Open") : row.duration
-                                    color: row.there ? theme.accent : win.quiet
+                                    color: row.there ? theme.accentText : theme.quietText
                                 }
                             }
                         }
@@ -1010,7 +1007,7 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 text: qsTr("F1 shows the shortcuts")
-                color: win.quiet
+                color: theme.quietText
                 font.pixelSize: 12
                 horizontalAlignment: Text.AlignHCenter
             }
@@ -1037,7 +1034,7 @@ ApplicationWindow {
             width: parent.width - 32
             text: win.notice
             textFormat: Text.PlainText
-            color: theme.accent
+            color: theme.accentText
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
         }
@@ -1087,7 +1084,7 @@ ApplicationWindow {
                 PlainButton {
                     objectName: "confirmStop"
                     text: qsTr("Stop")
-                    Material.foreground: win.wrong
+                    Material.foreground: theme.failureText
                     onClicked: {
                         const closing = stopDialog.closing
                         stopDialog.close()
@@ -1172,7 +1169,7 @@ ApplicationWindow {
                     visible: nameInAllButton.visible
                     text: qsTr("%1 may be the main voice of other videos in this list too. The name goes to whoever has none yet and says at least twice as much as any other.").arg(backend.mainName)
                     textFormat: Text.PlainText
-                    color: win.quiet
+                    color: theme.quietText
                     wrapMode: Text.Wrap
                 }
                 PlainButton {
@@ -1190,7 +1187,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         text: win.notice
                         textFormat: Text.PlainText
-                        color: theme.accent
+                        color: theme.accentText
                         wrapMode: Text.Wrap
                     }
                     PlainButton {
@@ -1225,7 +1222,7 @@ ApplicationWindow {
             Label {
                 Layout.preferredWidth: 430
                 text: qsTr("They run on this machine. A transcript downloads those it needs by itself.")
-                color: win.quiet
+                color: theme.quietText
                 wrapMode: Text.Wrap
             }
             Repeater {
@@ -1245,14 +1242,14 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true
                             text: win.modelNote(entry.details.key)
-                            color: win.quiet
+                            color: theme.quietText
                             font.pixelSize: 12
                         }
                     }
                     Label {
                         text: entry.details.downloading ? qsTr("%1%").arg(win.number(Math.floor(backend.modelProgress * 100)))
                                                         : qsTr("%1 MB").arg(win.number(entry.details.megabytes))
-                        color: win.quiet
+                        color: theme.quietText
                     }
                     PlainButton {
                         objectName: "model-" + entry.details.key
@@ -1327,7 +1324,7 @@ ApplicationWindow {
                     Label {
                         Layout.preferredWidth: 110
                         text: modelData.keys
-                        color: theme.accent
+                        color: theme.accentText
                         font.bold: true
                     }
                     Label { text: modelData.action }

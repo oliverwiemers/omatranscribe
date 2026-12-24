@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+
+# Builds the pacman package of the last commit. Its recipe is the one a release
+# would use, given the source it would download. Arguments go to makepkg, so
+# `bin/package --nocheck` leaves out the tests.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/build/package"
+version="$(git -C "$root" show HEAD:package/PKGBUILD | sed -n 's/^pkgver=//p')"
+if ! git -C "$root" show HEAD:CMakeLists.txt | grep -q "^project(omatranscribe VERSION $version "; then
+  echo "package/PKGBUILD and CMakeLists.txt name different versions." >&2
+  exit 1
+fi
+
+mkdir -p "$out"
+git -C "$root" show HEAD:package/PKGBUILD > "$out/PKGBUILD"
+git -C "$root" archive --prefix="omatranscribe-$version/" -o "$out/omatranscribe-$version.tar.gz" HEAD
+cd "$out"
+PKGDEST="$out" SRCDEST="$out" makepkg --force --cleanbuild "$@"
+echo
+echo "Install it with: sudo pacman -U $(PKGDEST="$out" makepkg --packagelist | tail -1)"

@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -39,6 +40,12 @@ const QList<QStringList> &aliases() {
 double luminance(const QColor &c) {
     auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
     return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
+}
+
+// WCAG's ratio, 1 for the same color and 21 for black on white.
+double contrast(const QColor &a, const QColor &b) {
+    const double one = luminance(a), other = luminance(b);
+    return (std::max(one, other) + .05) / (std::min(one, other) + .05);
 }
 
 } // namespace
@@ -184,6 +191,24 @@ QVariantMap Theme::colors() const {
 // Black or white, whichever reads on the accent (WCAG relative luminance).
 QColor Theme::accentForeground() const {
     return luminance(accent()) > .179 ? QColor("black") : QColor("white");
+}
+
+// The color, or darker on a light theme and lighter on a dark one, as little as
+// makes it readable (WCAG AA). A yellow made for a bright block of color
+// vanishes on white paper.
+QColor Theme::readable(const QString &key) const {
+    const QColor from = m_colors.contains(key) || fallbackColors().contains(key) ? color(key) : foreground();
+    const QColor to = luminance(background()) > .179 ? QColor("black") : QColor("white");
+    const QColor card = m_colors.contains("lighter_background") ? color("lighter_background") : background();
+    constexpr int steps = 20;
+    for (int step = 0; step < steps; ++step) {
+        const float share = float(step) / steps;
+        const auto mixed = [&](float a, float b) { return a + (b - a) * share; };
+        const QColor text = QColor::fromRgbF(mixed(from.redF(), to.redF()), mixed(from.greenF(), to.greenF()), mixed(from.blueF(), to.blueF()));
+        if (contrast(text, background()) >= 4.5 && contrast(text, card) >= 4.5)
+            return text;
+    }
+    return to;
 }
 
 void Theme::reload() {
