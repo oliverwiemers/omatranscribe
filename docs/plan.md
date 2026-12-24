@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 22.12.2026. Status: Etappe 1 (Machbarkeit) und Etappe 2 (Kern) sind fertig.
+Stand: 22.12.2026. Status: Etappen 1 bis 3 sind fertig.
 
 ## Ziel
 
@@ -54,8 +54,9 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 
 - Ist installiert (2026.12.12) und findet eine passende JavaScript-Laufzeit (Node 22), die YouTube-Downloads brauchen.
 - Audio: Original-Opus-Spur ohne Neukodierung, nicht die DRC-Variante mit angeglichener Lautstärke.
-- Video: AV1, sonst VP9, sonst H.264, mit Opus in MKV, ohne Neukodierung. Derzeit fest bis 1080p, eine höhere Auflösung wird später wählbar.
-- Später zusätzlich eine Option "Kompatibel": H.264 und AAC in MP4.
+- Video: AV1, sonst VP9, sonst H.264, mit Opus in MKV, ohne Neukodierung. Auflösung wählbar von 720p bis zur besten, Standard ist 1080p.
+- Option "Läuft auf jedem Gerät": H.264 und AAC in MP4, bei reinem Audio AAC in M4A. YouTube bietet H.264 nur bis 1080p an.
+- Dasselbe Video in einer anderen Auflösung landet als eigene Datei daneben.
 - Die eigene yt-dlp-Konfiguration wird nicht gelesen, weil sie Namen und Formate ändern könnte. Die JavaScript-Laufzeit gibt die App deshalb selbst an.
 - Vorhandene Dateien werden wiederverwendet statt ersetzt. Ein neues Transkript bekommt einen Zähler, falls das alte bearbeitet wurde.
 - Playlists und Kanäle: erst die Liste laden und anzeigen, dann auswählen und starten. Bereits Geladenes wird übersprungen, ein Abbruch lässt sich fortsetzen.
@@ -93,7 +94,10 @@ Sprechererkennung: Nemotron 3 Diarization (109 MB), bis zu 8 Sprecher.
 - Dauer für dasselbe Gespräch: 2 s auf der Grafikkarte, 18 s auf der CPU.
 - Whisper liefert Zeitstempel nur pro Segment, Parakeet pro Token. Bei 96 % der übereinstimmenden Wörter kommt trotzdem derselbe Sprecher heraus.
 - Eine Person wurde auf zwei Sprecher aufgeteilt, vermutlich durch einen alten Einspieler mit anderem Klang. Deshalb braucht die App das Zusammenführen von Sprechern.
-- Einzelne eingestreute Wörter erzeugen Mini-Redebeiträge, vor allem bei Parakeet. Sehr kurze Beiträge sollten geglättet werden.
+- Zuordnung: Ein Satz gehört einem Sprecher. Mitten im Satz wechselt er nur, wenn beide mindestens fünf Wörter und 1,5 Sekunden lang reden. Damit stimmen Whisper und Parakeet bei 99,0 % der gemeinsamen Wörter überein (Zuordnung pro Wort oder Segment: 96,6 %), und Beiträge aus ein oder zwei verirrten Wörtern verschwinden.
+- Hört das Modell nur eine Stimme, bleibt das Transkript ohne Sprechernamen.
+- Umbenennen und Zusammenführen ändert die fertigen Dateien direkt, ohne Zusatzdatei. So bleiben eigene Änderungen erhalten, und es geht auch später noch mit `omatranscribe speakers`. Gleicher Name heißt zusammengeführt.
+- Langer Test: 2:10 Stunden Audio mit Parakeet und Sprechererkennung brauchen 76 s und 524 MB Arbeitsspeicher.
 
 Die Engine meldet keinen Fortschritt. Die App teilt das Audio deshalb an leisen Stellen in Stücke von etwa drei Minuten. Die Qualität leidet nicht: Die Abweichung zu Parakeet Ultra ist mit 8,6 % dieselbe wie am Stück.
 
@@ -110,7 +114,9 @@ published: 2026-12-01
 duration: "00:42:10"
 language: de
 model: whisper-large-v3-turbo
-speakers: 2
+speakers:
+  - "Sprecher 1"
+  - "Sprecher 2"
 ---
 
 ## Einleitung
@@ -123,10 +129,10 @@ Die Antwort als eigener Absatz.
 ```
 
 - Überschriften kommen aus den YouTube-Kapiteln, falls vorhanden.
-- Ein Zeitstempel pro Redebeitrag statt pro Zeile spart Tokens und bleibt zitierbar. Lange Beiträge werden in Absätze geteilt.
+- Ein Zeitstempel pro Redebeitrag statt pro Zeile spart Tokens und bleibt zitierbar. Lange Beiträge werden in Absätze geteilt, jeder mit eigenem Zeitstempel. Nach einer Überschrift wird der Sprecher erneut genannt.
 - Ohne Sprechererkennung beginnt jeder Absatz mit seinem Zeitstempel. Absätze enden an Satzenden, nach Pausen oder ab etwa 400 Zeichen.
-- TXT: derselbe Text ohne Markdown und ohne Metadaten-Block.
-- SRT: immer mit Zeitstempeln, weil das Format sie verlangt. Der Schalter gilt nur für Markdown und TXT.
+- TXT: derselbe Text ohne Markdown und ohne Metadaten-Block, Sprecher als `Sprecher 1: …`.
+- SRT: höchstens 84 Zeichen und 7 Sekunden pro Untertitel, der Sprecher steht nur beim Wechsel davor. Immer mit Zeitstempeln, weil das Format sie verlangt. Der Schalter gilt nur für Markdown und TXT.
 - Playlists und Kanäle: eine Datei pro Video und eine `index.md` mit Links.
 
 ### Browser-Cookies
@@ -146,13 +152,15 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 - transcribe.cpp ist jung (v0.6.0), die Schnittstelle kann sich ändern. Version festschreiben. Ausweichlösung: parakeet.cpp plus whisper.cpp.
 - YouTube ändert regelmäßig etwas, yt-dlp muss aktuell bleiben. Deshalb das Systempaket nutzen und nicht selbst bündeln.
 - Die Sprechererkennung ist die größte Schwachstelle für die Qualität der Transkripte.
+- Nennt YouTube die falsche Sprache, übersetzt Whisper schlecht, statt mitzuschreiben. In der Kommandozeile hilft `--language`, im Fenster lässt sich die Sprache noch nicht wählen.
+- Beginnt eine Aufnahme mitten im Satz, lässt Whisper streckenweise Satzzeichen weg. Den vorherigen Text als Kontext mitzugeben hilft nicht: Es erfindet dann Wörter (16 % statt 8,6 % Abweichung zu Parakeet).
 - YouTube tauscht Cookies in offenen Tabs regelmäßig aus, eine erkannte Anmeldung kann also trotzdem abgelaufen sein.
 
 ## Etappen
 
 1. **Machbarkeit:** erledigt am 22.12.2026, Ergebnisse stehen oben.
 2. **Kern:** erledigt am 22.12.2026. Einzelnes Video, drei Schalter, Whisper turbo mit einmaligem Modell-Download, Markdown-Export, Kommandozeile. Das Testvideo (21:42) braucht vom Link bis zum Transkript 28 Sekunden.
-3. **Ausbau:** Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und Option "Kompatibel".
+3. **Ausbau:** erledigt am 22.12.2026. Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und "Läuft auf jedem Gerät". Das Testvideo (21:42) braucht mit Sprechern 31 s (Whisper) oder 22 s (Parakeet) ab Link.
 4. **Mengen:** Playlists und Kanäle mit Auswahl, Warteschlange und Fortsetzen.
 5. **Cookies:** Browser-Erkennung, Dropdown, Prüfung der Anmeldung, Pausen. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** Theme, Sprachen, Tests, Paket.

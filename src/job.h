@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 
+#include "render.h"
 #include "transcriber.h"
 #include "videoinfo.h"
 
@@ -26,9 +27,20 @@ struct JobOptions {
     QString outputDirectory;
     QString language; // empty: what the video says, or else detected
 
+    QString model = "whisper";
+    bool speakers = true;
+    TranscriptFormats formats = TranscriptFormat::Markdown;
+    bool timestamps = true;
+
+    int maxResolution = 1080; // 0 for the best there is
+    // H.264 and AAC in MP4, which plays everywhere, rather than the smallest files.
+    bool compatible = false;
+
     // A transcript is made from the sound, so asking for one asks for that too.
     bool wantsSound() const { return audio || transcript; }
-    bool wantsAnything() const { return transcript || audio || video; }
+    bool wantsAnything() const { return transcript ? formats.toInt() != 0 : audio || video; }
+    // The keys of the models it takes.
+    QStringList models() const;
     bool discardsAudio() const { return transcript && !video && !keepAudio; }
 
     static QString defaultOutputDirectory();
@@ -40,13 +52,14 @@ class Job : public QObject {
     Q_OBJECT
 
 public:
-    enum Stage { Idle, LookingUp, Downloading, FetchingModel, Preparing, Transcribing, Done, Failed, Cancelled };
+    enum Stage { Idle, LookingUp, Downloading, FetchingModel, Preparing, Transcribing, FindingSpeakers, Done, Failed, Cancelled };
     Q_ENUM(Stage)
 
     // The programs it runs; tests put their own here.
     struct Tools {
         QString ytDlp = "yt-dlp";
         QString ffmpeg = "ffmpeg";
+        QString ffprobe = "ffprobe";
     };
 
     Job(Transcriber *transcriber, ModelStore *models, const Tools &tools, QObject *parent = nullptr);
@@ -61,13 +74,18 @@ public:
     double progress() const { return m_progress; } // 0 to 1, or -1 when unknown
     const VideoInfo &video() const { return m_video; }
     const JobOptions &options() const { return m_options; }
-    QString transcriptPath() const { return m_transcriptPath; }
+    // One for each format, Markdown first.
+    const QStringList &transcriptPaths() const { return m_transcriptPaths; }
+    // Without their speakers' names, which are beside it: "Speaker 1" and so on.
+    const Transcript &transcript() const { return m_transcript; }
+    QStringList speakerNames() const;
     QString mediaPath() const { return m_mediaPath; }
-    QString language() const { return m_language; }
+    QString language() const { return m_transcript.language; }
     QString failure() const { return m_failure; }
     QStringList warnings() const { return m_warnings; }
 
-    static QStringList downloadArguments(const JobOptions &options, const QString &baseName,
+    // name is the file's, without an ending.
+    static QStringList downloadArguments(const JobOptions &options, const QString &name,
                                          const QString &workDirectory, const QString &infoFile);
     // The reason in what yt-dlp printed, without its own prefixes.
     static QString ytDlpError(const QString &output);
@@ -82,19 +100,24 @@ private:
 
     void run(const QString &program, const QStringList &arguments, Finished finished,
              std::function<void(const QByteArray &line)> onLine = {});
+    // Does the work on a thread, and then goes on here unless it was cancelled.
+    void inBackground(std::function<void()> work, std::function<void()> then);
+    Transcriber::Progress progressFromThread();
     void lookUp();
-    void download();
+    void chooseMedia();
+    void useOrDownload(const QString &name);
+    void download(const QString &name);
     void fetchModel();
     void prepare();
     void transcribe();
-    void write(const Transcript &transcript);
+    void findSpeakers();
+    void write();
     void setStage(Stage stage);
     void setProgress(double progress);
     void fail(const QString &reason);
     void end(Stage stage);
     void stopProcess();
-    QString existingMedia(const QString &baseName) const;
-    QString baseName() const;
+    QString existingMedia(const QString &name) const;
 
     Transcriber *m_transcriber;
     ModelStore *m_models;
@@ -104,8 +127,9 @@ private:
     double m_progress = -1;
     JobOptions m_options;
     VideoInfo m_video;
-    QString m_transcriptPath, m_mediaPath, m_language, m_failure;
-    QStringList m_warnings;
+    Transcript m_transcript;
+    QString m_mediaPath, m_failure;
+    QStringList m_transcriptPaths, m_warnings;
     bool m_reusedMedia = false;
 
     std::unique_ptr<QTemporaryDir> m_work;

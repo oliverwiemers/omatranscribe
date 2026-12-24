@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QLockFile>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -25,8 +26,9 @@
 #include "cli.h"
 #include "folderpicker.h"
 #include "job.h"
-#include "markdown.h"
 #include "modelstore.h"
+#include "render.h"
+#include "speakernames.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -72,9 +74,10 @@ QByteArray read(const QString &path) {
 // Hands back what it was given, or waits to be cancelled.
 class FakeTranscriber : public Transcriber {
 public:
-    Result run(const QString &, const std::vector<qint16> &pcm, const QString &language, const std::atomic<bool> &cancel,
-               const std::function<void(double)> &progress) override {
+    Result run(const QString &path, const std::vector<qint16> &pcm, const QString &language, const std::atomic<bool> &cancel,
+               const Progress &progress) override {
         samples = pcm.size();
+        model = QFileInfo(path).fileName();
         hint = language;
         progress(0.5);
         while (wait && !cancel)
@@ -84,7 +87,22 @@ public:
         return result;
     }
 
-    Result answer{{"de", {{0, 2000, "Guten Tag."}, {2000, 4000, "Wie geht es?"}}, {}}, {}, false};
+    Voices findSpeakers(const QString &, const std::vector<qint16> &, const std::atomic<bool> &cancel,
+                        const Progress &progress) override {
+        ++searches;
+        progress(0.5);
+        while (waitForVoices && !cancel)
+            QThread::msleep(5);
+        Voices result = voices;
+        result.cancelled = cancel;
+        return result;
+    }
+
+    Result answer{{"de", {{0, 2000, "Guten Tag.", 0, {}}, {2000, 4000, "Wie geht es?", 0, {}}}, {}}, {}, false, false};
+    Voices voices;
+    std::atomic<bool> waitForVoices{false};
+    std::atomic<int> searches{0};
+    QString model;
     std::atomic<bool> wait{false};
     std::atomic<size_t> samples{0};
     QString hint;
@@ -95,6 +113,13 @@ public:
     void choose(const QString &) override { emit chosen(answer); }
     QString answer;
 };
+
+const VideoInfo kTalk{"x", "Say \"hi\": a talk", "Kanal", "https://e.org/x", "2026-12-01", "de", 3723000, 0,
+                      {{0, "Start"}, {10000, "Nobody speaks"}, {20000, "End"}}};
+
+QString spoken(const Transcript &transcript, TranscriptFormat format = TranscriptFormat::Text, bool timestamps = false) {
+    return render(format, {}, transcript, {"m", {"A", "B", "C"}, timestamps});
+}
 
 // A yt-dlp that knows one video, a model that is already there, and a folder to
 // save to. Its yt-dlp copies a real sound file, so ffmpeg has work to do.
@@ -109,7 +134,12 @@ struct Studio {
         QDir(dir.path()).mkpath("bin");
         QDir(dir.path()).mkpath("models");
         write(dir.filePath("models/model.gguf"), "model");
-        models = std::make_unique<ModelStore>(ModelFile{"test-model", "model.gguf", {}, 5, {}}, dir.filePath("models"));
+        write(dir.filePath("models/fast.gguf"), "fast");
+        write(dir.filePath("models/voices.gguf"), "voices");
+        models = std::make_unique<ModelStore>(QList<ModelFile>{{"whisper", "test-model", "model.gguf", {}, 5, {}},
+                                                               {"parakeet", "fast-model", "fast.gguf", {}, 4, {}},
+                                                               {"speakers", "voices", "voices.gguf", {}, 6, {}}},
+                                              dir.filePath("models"));
         tools.ytDlp = dir.filePath("bin/yt-dlp");
         QFile::copy(QFINDTESTDATA("fake-yt-dlp"), tools.ytDlp);
         QFile::setPermissions(tools.ytDlp, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -333,45 +363,198 @@ private slots:
         QCOMPARE(readProbe("null").problem, Probe::Unreadable);
     }
 
+    void sentencesEndWhereTheyShould() {
+        for (const char *whole : {"Ja.", "Ist das so?", "\"Nein!\"", "Es war 2026.", "そうです。", "Ende.)"})
+            QVERIFY2(endsSentence(QString::fromUtf8(whole)), whole);
+        for (const char *open : {"", "und", "Am 14.", "z. B.", "Frau Dr.", "(vgl."})
+            QVERIFY2(!endsSentence(QString::fromUtf8(open)), open);
+
+        const QList<Segment> parts = sentences({{0, 100, "Am "}, {100, 200, "3. "}, {200, 300, "Mai. "}, {300, 400, "Und "},
+                                                {3000, 3100, "dann?"}});
+        QCOMPARE(parts.size(), 3); // the last two apart for the pause
+        QCOMPARE(parts[0].text, QString("Am 3. Mai."));
+        QCOMPARE(parts[0].endMs, 300);
+        QCOMPARE(parts[2].startMs, 3000);
+    }
+
+    void wordsGetTimesFromTheirSegment() {
+        const QList<Word> words = wordsOf({1000, 2000, "ab cdefg h", 0, {}});
+        QCOMPARE(words.size(), 3);
+        QCOMPARE(words[0].startMs, 1000);
+        QCOMPARE(words[1].startMs, 1300);
+        QCOMPARE(words[2].endMs, 2000);
+        // Scripts that write no spaces still have places to break.
+        QVERIFY(wordsOf({0, 1000, QString::fromUtf8("今日は天気がいいです"), 0, {}}).size() > 5);
+    }
+
+    void speakersGetWholeSentences() {
+        // The voices change a word too late and too early, and one butts in.
+        QList<Word> words;
+        qint64 at = 0;
+        for (const QString &word : QString("Wie sehen Sie das? Ich sehe das ganz anders als Sie. Warum?").split(' ')) {
+            words << Word{at, at + 400, word + ' '};
+            at += 400;
+        }
+        const Transcript transcript{"de", sentences(words), {}};
+        const QList<SpeakerTurn> turns{{0, 1300, 7}, {1300, 4500, 3}, {2400, 2600, 5}, {4500, 4800, 7}};
+        const Transcript result = withSpeakers(transcript, turns);
+        QCOMPARE(spoken(result), QString("A: Wie sehen Sie das?\n\nB: Ich sehe das ganz anders als Sie.\n\nA: Warum?\n"));
+        QCOMPARE(result.language, QString("de"));
+
+        const QList<SpeakerSummary> speakers = summarizeSpeakers(result);
+        QCOMPARE(speakers.size(), 2);
+        QCOMPARE(speakers[0].talkMs, 2000);
+        QCOMPARE(speakers[1].sample, QString("Ich sehe das ganz anders als Sie."));
+
+        // With one voice, or none, there is nobody to tell apart.
+        QCOMPARE(spoken(withSpeakers(transcript, {{0, 5000, 2}})), spoken(transcript));
+        QCOMPARE(spoken(withSpeakers(transcript, {})), spoken(transcript));
+        QVERIFY(summarizeSpeakers(transcript).isEmpty());
+        QCOMPARE(withSpeakers({}, turns).segments.size(), 0);
+    }
+
+    void speakersCanChangeInsideASentence() {
+        // Text without punctuation is one endless sentence.
+        const Transcript transcript{"de", {{0, 4000, "eins zwei drei vier fünf sechs", 0, {}}, {4000, 8000, "ab bc cd de ef fg", 0, {}}}, {}};
+        const Transcript result = withSpeakers(transcript, {{0, 4000, 1}, {4000, 8000, 2}});
+        QCOMPARE(spoken(result), QString("A: eins zwei drei vier fünf sechs\n\nB: ab bc cd de ef fg\n"));
+    }
+
     void markdownHasMetadataChaptersAndParagraphs() {
-        VideoInfo video;
-        video.title = "Say \"hi\": a talk";
-        video.channel = "Kanal";
-        video.url = "https://e.org/x";
-        video.published = "2026-12-01";
-        video.durationMs = 3723000;
-        video.chapters = {{0, "Start"}, {10000, "Nobody speaks"}, {20000, "End"}};
-        Transcript transcript;
-        transcript.language = "de";
-        transcript.segments = {{0, 2000, " Eins."}, {2100, 4000, "Zwei."}, {21000, 23000, "Drei."}};
-        QCOMPARE(renderMarkdown(video, transcript, "m"), QString("---\n"
-                                                                 "title: \"Say \\\"hi\\\": a talk\"\n"
-                                                                 "channel: \"Kanal\"\n"
-                                                                 "url: \"https://e.org/x\"\n"
-                                                                 "published: 2026-12-01\n"
-                                                                 "duration: \"01:02:03\"\n"
-                                                                 "language: de\n"
-                                                                 "model: m\n"
-                                                                 "---\n\n"
-                                                                 "## Start\n\n"
-                                                                 "[00:00:00] Eins. Zwei.\n\n"
-                                                                 "## End\n\n"
-                                                                 "[00:00:21] Drei.\n"));
+        Transcript transcript{"de", {{0, 2000, " Eins.", 0, {}}, {2100, 4000, "Zwei.", 0, {}}, {21000, 23000, "Drei.", 0, {}}}, {}};
+        const QString head = "---\n"
+                             "title: \"Say \\\"hi\\\": a talk\"\n"
+                             "channel: \"Kanal\"\n"
+                             "url: \"https://e.org/x\"\n"
+                             "published: 2026-12-01\n"
+                             "duration: \"01:02:03\"\n"
+                             "language: de\n"
+                             "model: m\n";
+        const auto markdown = [&](bool timestamps, const QStringList &names) {
+            return render(TranscriptFormat::Markdown, kTalk, transcript, {"m", names, timestamps});
+        };
+        QCOMPARE(markdown(true, {}), head + "---\n\n## Start\n\n[00:00:00] Eins. Zwei.\n\n## End\n\n[00:00:21] Drei.\n");
+        QCOMPARE(markdown(false, {}), head + "---\n\n## Start\n\nEins. Zwei.\n\n## End\n\nDrei.\n");
+
+        // A chapter introduces its first speaker even if they just talked.
+        transcript.segments[0].speaker = 1;
+        transcript.segments[1].speaker = transcript.segments[2].speaker = 2;
+        const QString speakers = "speakers:\n  - \"Ada\"\n  - \"Bo\"\n---\n\n";
+        QCOMPARE(markdown(true, {"Ada", "Bo"}),
+                 head + speakers + "## Start\n\n**Ada** [00:00:00]\nEins.\n\n**Bo** [00:00:02]\nZwei.\n\n## End\n\n**Bo** [00:00:21]\nDrei.\n");
+        QCOMPARE(markdown(false, {"Ada", "Bo"}),
+                 head + speakers + "## Start\n\n**Ada**\nEins.\n\n**Bo**\nZwei.\n\n## End\n\n**Bo**\nDrei.\n");
+
+        QCOMPARE(render(TranscriptFormat::Text, kTalk, transcript, {"m", {"Ada", "Bo"}, true}),
+                 QString("Start\n\n[00:00:00] Ada: Eins.\n\n[00:00:02] Bo: Zwei.\n\n\nEnd\n\n[00:00:21] Bo: Drei.\n"));
+    }
+
+    void subtitlesAreShortEnoughToRead() {
+        // Timestamps off is for the others; subtitles are nothing without.
+        const Transcript talk{"de", {{0, 100, "Ja.", 1, {}}, {5000, 6000, "Und nun?", 1, {}}, {6000, 7000, "Gut.", 2, {}}}, {}};
+        QCOMPARE(spoken(talk, TranscriptFormat::Subtitles),
+                 QString("1\n00:00:00,000 --> 00:00:01,000\nA: Ja.\n\n"
+                         "2\n00:00:05,000 --> 00:00:06,000\nUnd nun?\n\n"
+                         "3\n00:00:06,000 --> 00:00:07,000\nB: Gut.\n"));
+
+        // A long passage is shared out evenly, without gaps or overlaps.
+        const QString words = QString("wort ").repeated(60).trimmed();
+        for (const QString &text : {words, QString::fromUtf8("字").repeated(300)}) {
+            const QString out = spoken({"", {{3600000, 3624000, text, 0, {}}}, {}}, TranscriptFormat::Subtitles);
+            const QStringList cues = out.trimmed().split("\n\n");
+            QCOMPARE(cues.size(), 4);
+            QVERIFY(cues[0].startsWith("1\n01:00:00,000 --> 01:00:0"));
+            QString end, joined;
+            for (const QString &cue : cues) {
+                const QStringList lines = cue.split('\n');
+                QVERIFY(lines.size() <= 4);
+                for (const QString &line : lines.mid(2))
+                    QVERIFY(line.size() <= (text == words ? 45 : 84));
+                if (!end.isEmpty())
+                    QCOMPARE(lines[1].left(12), end);
+                end = lines[1].right(12);
+                joined += lines.mid(2).join(' ') + (text == words ? " " : "");
+            }
+            QCOMPARE(end, QString("01:00:24,000"));
+            QCOMPARE(joined.trimmed(), text);
+        }
+    }
+
+    void speakersAreRenamedInTheFiles() {
+        const Transcript transcript{"", {{0, 2000, "Eins.", 1, {}}, {2000, 4000, "Zwei.", 2, {}}, {4000, 6000, "Drei.", 3, {}},
+                                         {6000, 8000, "Vier: fünf.", 1, {}}}, {}};
+        const auto renamed = [&](TranscriptFormat format, const QHash<QString, QString> &names, bool timestamps = true) {
+            return renameSpeakers(spoken(transcript, format, timestamps), format, names);
+        };
+        const QString markdown = renamed(TranscriptFormat::Markdown, {{"A", "Ada"}});
+        QCOMPARE(speakersIn(markdown), (QStringList{"Ada", "B", "C"}));
+        QCOMPARE(markdown.count("**Ada**"), 2);
+        QVERIFY(markdown.contains("**Ada** [00:00:06]\nVier: fünf.\n"));
+        QCOMPARE(renamed(TranscriptFormat::Markdown, {}), spoken(transcript, TranscriptFormat::Markdown, true));
+
+        // Two with one name are one, in the list too, and talk on.
+        const QString merged = renamed(TranscriptFormat::Markdown, {{"C", "B"}});
+        QCOMPARE(speakersIn(merged), (QStringList{"A", "B"}));
+        QVERIFY(merged.contains("**B** [00:00:02]\nZwei. Drei.\n\n**A** [00:00:06]"));
+        QCOMPARE(renamed(TranscriptFormat::Text, {{"C", "B"}}),
+                 QString("[00:00:00] A: Eins.\n\n[00:00:02] B: Zwei. Drei.\n\n[00:00:06] A: Vier: fünf.\n"));
+        QCOMPARE(renamed(TranscriptFormat::Text, {{"A", "B"}, {"B", "A"}, {"C", "B"}}, false),
+                 QString("B: Eins.\n\nA: Zwei.\n\nB: Drei. Vier: fünf.\n"));
+        const QString subtitles = renamed(TranscriptFormat::Subtitles, {{"C", "B"}});
+        QVERIFY(subtitles.contains("\nB: Zwei.\n") && subtitles.contains("\nDrei.\n") && subtitles.contains("\nA: Vier: fünf."));
+
+        // A long turn keeps its paragraph and its time.
+        const QString lengthy = QString("Wort ").repeated(80).trimmed() + '.';
+        QCOMPARE(renameSpeakers("[00:00:02] B: " + lengthy + "\n\n[00:00:44] C: " + lengthy + '\n', TranscriptFormat::Text, {{"C", "B"}}),
+                 "[00:00:02] B: " + lengthy + "\n\n[00:00:44] " + lengthy + '\n');
+
+        QCOMPARE(cleanName(" Dr. *Ada*:\n[x] "), QString("Dr. Ada x"));
+        QSet<QString> found;
+        renameSpeakers(spoken(transcript), TranscriptFormat::Text, {{"A", "X"}, {"Z", "Y"}}, &found);
+        QCOMPARE(found, QSet<QString>{"A"});
+    }
+
+    void aMergeCanBeTakenBack() {
+        QTemporaryDir dir;
+        const Transcript transcript{"", {{0, 2000, "Eins.", 1, {}}, {2000, 4000, "Zwei.", 2, {}}, {4000, 6000, "Drei.", 3, {}}}, {}};
+        const QString markdown = dir.filePath("t.md"), text = dir.filePath("t.txt");
+        const QByteArray original = spoken(transcript, TranscriptFormat::Markdown, true).toUtf8();
+        QVERIFY(write(markdown, original) && write(text, spoken(transcript).toUtf8()));
+
+        SpeakerNames names({markdown, text}, {"A", "B", "C"});
+        QCOMPARE(names.rename(2, "B"), QString());
+        QCOMPARE(names.names(), (QStringList{"A", "B", "B"}));
+        QCOMPARE(read(text), QByteArray("A: Eins.\n\nB: Zwei. Drei.\n"));
+        QCOMPARE(names.rename(2, " "), QString());
+        QCOMPARE(read(markdown), original);
+        QCOMPARE(names.rename(0, "Ada"), QString());
+        QCOMPARE(names.rename(1, "Ada"), QString());
+        QCOMPARE(read(text), QByteArray("Ada: Eins. Zwei.\n\nC: Drei.\n"));
+
+        // What someone wrote into a file since is kept, so the two stay one.
+        QVERIFY(write(text, "Ada: Eins. Zwei! Neu.\n\nC: Drei.\n"));
+        QCOMPARE(names.rename(1, "Bo"), QString());
+        QCOMPARE(read(text), QByteArray("Bo: Eins. Zwei! Neu.\n\nC: Drei.\n"));
+        QCOMPARE(names.names(), (QStringList{"Bo", "Bo", "C"}));
+
+        QVERIFY(QFile::remove(text));
+        QVERIFY(!names.rename(0, "X").isEmpty());
+        QCOMPARE(names.names(), (QStringList{"Bo", "Bo", "C"}));
     }
 
     void markdownBreaksLongTalkIntoParagraphs() {
         const QString words = QString("wort ").repeated(20).trimmed(); // 99 characters
         auto paragraphs = [](const QList<Segment> &segments) {
-            return int(renderMarkdown({}, {{}, segments, {}}, "m").count("\n["));
+            return int(render(TranscriptFormat::Markdown, {}, {{}, segments, {}}, {"m", {}, true}).count("\n["));
         };
         QList<Segment> sentences, endless, paused;
         for (int i = 0; i < 20; ++i) {
-            sentences << Segment{i * 1000, i * 1000 + 1000, words + '.'};
-            endless << Segment{i * 1000, i * 1000 + 1000, words};
+            sentences << Segment{i * 1000, i * 1000 + 1000, words + '.', 0, {}};
+            endless << Segment{i * 1000, i * 1000 + 1000, words, 0, {}};
         }
         QCOMPARE(paragraphs(sentences), 5); // after 4 sentences each
         QCOMPARE(paragraphs(endless), 2);   // after 1000 characters each
-        paused = {{0, 1000, words + '.'}, {1000, 2000, words + '.'}, {5000, 6000, "Neu."}};
+        paused = {{0, 1000, words + '.', 0, {}}, {1000, 2000, words + '.', 0, {}}, {5000, 6000, "Neu.", 0, {}}};
         QCOMPARE(paragraphs(paused), 2);
     }
 
@@ -401,19 +584,29 @@ private slots:
             options.audio = audio;
             options.video = video;
             options.outputDirectory = "/out";
-            return Job::downloadArguments(options, "100% [x]", "/work", "/work/info.json");
+            return Job::downloadArguments(options, "100% [x]", "/work", "/work/info.json").join(' ');
         };
         // A transcript alone still needs the sound.
-        for (const QStringList &sound : {arguments(true, false, false), arguments(false, true, false)}) {
-            QVERIFY(sound.contains("ba/b") && sound.contains("-x"));
-            QVERIFY(sound.contains("100%% [x].%(ext)s"));
+        for (const QString &sound : {arguments(true, false, false), arguments(false, true, false)}) {
+            QVERIFY(sound.contains("-f ba/b -S lang,acodec ") && sound.contains(" -x "));
+            QVERIFY(sound.contains("-o 100%% [x].%(ext)s"));
+            QVERIFY(sound.contains("home:/out") && sound.contains("temp:/work"));
         }
-        QVERIFY(arguments(true, false, true).contains("bv+ba/b"));
-        QVERIFY(arguments(false, true, true).contains("bv+ba/b"));
-        QVERIFY(arguments(false, false, true).contains("bv/b"));
-        QVERIFY(arguments(false, false, true).contains("100%% [x] (no sound).%(ext)s"));
-        QVERIFY(arguments(true, true, false).contains("home:/out"));
-        QVERIFY(arguments(true, true, false).contains("temp:/work"));
+        QVERIFY(arguments(true, false, true).contains("-f bv+ba/b -S lang,res:1080,vcodec,acodec "));
+        QVERIFY(arguments(false, true, true).contains("--merge-output-format mkv --remux-video mkv"));
+        QVERIFY(arguments(false, false, true).contains("-f bv/b "));
+
+        JobOptions options;
+        options.compatible = true;
+        const auto listed = [&] { return Job::downloadArguments(options, "x", "/w", "/i").join(' '); };
+        QVERIFY(listed().contains("-S lang,acodec:aac "));
+        options.video = true;
+        options.maxResolution = 720;
+        QVERIFY(listed().contains("-S lang,vcodec:h264,res:720,acodec:aac "));
+        QVERIFY(listed().contains("--remux-video mp4"));
+        options.compatible = false;
+        options.maxResolution = 0;
+        QVERIFY(listed().contains("-S lang,res,vcodec,acodec "));
     }
 
     void ytDlpErrorsAreReadable() {
@@ -427,15 +620,17 @@ private slots:
         const auto job = studio.finish(studio.options());
         QVERIFY2(job->stage() == Job::Done, qPrintable(job->failure()));
         QCOMPARE(job->mediaPath(), studio.saved(".opus"));
-        QCOMPARE(job->transcriptPath(), studio.saved(".md"));
+        QCOMPARE(job->transcriptPaths(), QStringList{studio.saved(".md")});
         QCOMPARE(studio.files().size(), 2);
-        const QByteArray text = read(job->transcriptPath());
+        const QByteArray text = read(job->transcriptPaths().value(0));
         QVERIFY(text.contains("model: test-model"));
         QVERIFY(text.contains("[00:00:00] Guten Tag. Wie geht es?"));
         // The sound reached the model as a second of 16 kHz mono, with the
         // language the video names.
         QCOMPARE(size_t(studio.transcriber.samples), size_t(kSampleRate));
         QCOMPARE(studio.transcriber.hint, QString("de"));
+        QCOMPARE(studio.transcriber.model, QString("model.gguf"));
+        QCOMPARE(int(studio.transcriber.searches), 1);
         QCOMPARE(leftovers(), QStringList());
     }
 
@@ -457,13 +652,13 @@ private slots:
         QCOMPARE(job->mediaPath(), studio.saved(".opus"));
         QVERIFY(QFile::exists(studio.saved(".opus")));
         // And the first transcript wasn't replaced.
-        QCOMPARE(job->transcriptPath(), studio.saved(" (2).md"));
+        QCOMPARE(job->transcriptPaths(), QStringList{studio.saved(" (2).md")});
         QVERIFY(QFile::exists(studio.saved(".md")));
     }
 
     void jobKeepsTheAudioWhenTranscribingFails() {
         Studio studio;
-        studio.transcriber.answer = {{}, "out of memory", false};
+        studio.transcriber.answer = {{}, "out of memory", false, false};
         JobOptions options = studio.options();
         options.keepAudio = false;
         const auto job = studio.finish(options);
@@ -477,11 +672,112 @@ private slots:
         studio.transcriber.answer = {};
         const auto job = studio.finish(studio.options());
         QCOMPARE(job->stage(), Job::Done);
-        QCOMPARE(job->transcriptPath(), QString());
+        QCOMPARE(job->transcriptPaths(), QStringList());
         QCOMPARE(job->warnings().size(), 1);
 
-        studio.transcriber.answer = {{"de", {{0, 1000, "Ja."}}, {180000}}, {}, false};
+        studio.transcriber.answer = {{"de", {{0, 1000, "Ja.", 0, {}}}, {180000}}, {}, false, false};
         QVERIFY(studio.finish(studio.options())->warnings().value(0).contains("00:03:00"));
+    }
+
+    void jobTellsSpeakersApart() {
+        Studio studio;
+        studio.transcriber.voices.turns = {{0, 2000, 4}, {2000, 4000, 1}};
+        JobOptions options = studio.options();
+        options.formats = TranscriptFormat::Markdown | TranscriptFormat::Text | TranscriptFormat::Subtitles;
+        auto job = studio.finish(options);
+        QVERIFY2(job->stage() == Job::Done, qPrintable(job->failure()));
+        QCOMPARE(job->transcriptPaths(), (QStringList{studio.saved(".md"), studio.saved(".txt"), studio.saved(".srt")}));
+        QCOMPARE(job->speakerNames(), (QStringList{"Speaker 1", "Speaker 2"}));
+        QCOMPARE(speakersIn(read(studio.saved(".md"))), job->speakerNames());
+        QCOMPARE(read(studio.saved(".txt")),
+                 QByteArray("[00:00:00] Speaker 1: Guten Tag.\n\n[00:00:02] Speaker 2: Wie geht es?\n"));
+        QVERIFY(read(studio.saved(".srt")).contains("Speaker 2: Wie geht es?"));
+
+        // The files of one job share a number, even where only one is taken.
+        QVERIFY(QFile::remove(studio.saved(".md")) && QFile::remove(studio.saved(".srt")));
+        options.speakers = options.timestamps = false;
+        options.model = "parakeet";
+        job = studio.finish(options);
+        QCOMPARE(job->transcriptPaths().value(2), studio.saved(" (2).srt"));
+        QCOMPARE(read(studio.saved(" (2).txt")), QByteArray("Guten Tag. Wie geht es?\n"));
+        QVERIFY(read(studio.saved(" (2).md")).contains("model: fast-model"));
+        QCOMPARE(studio.transcriber.model, QString("fast.gguf"));
+        QCOMPARE(int(studio.transcriber.searches), 1);
+    }
+
+    void jobKeepsTheTextWithoutSpeakers() {
+        Studio studio;
+        studio.transcriber.voices.error = "out of memory";
+        const auto job = studio.finish(studio.options());
+        QCOMPARE(job->stage(), Job::Done);
+        QVERIFY(job->warnings().value(0).contains("out of memory"));
+        QVERIFY(read(studio.saved(".md")).contains("[00:00:00] Guten Tag. Wie geht es?"));
+    }
+
+    void jobStopsWhileFindingSpeakers() {
+        Studio studio;
+        studio.transcriber.waitForVoices = true;
+        const auto job = studio.job();
+        job->start(studio.options());
+        QTRY_COMPARE(job->stage(), Job::FindingSpeakers);
+        QTRY_COMPARE(job->progress(), 0.5);
+        job->cancel();
+        QTRY_COMPARE(job->stage(), Job::Cancelled);
+        QCOMPARE(job->transcriptPaths(), QStringList());
+        QVERIFY(!QFile::exists(studio.saved(".md")));
+    }
+
+    void jobNamesTheModelThatKnowsTheLanguage() {
+        Studio studio;
+        studio.transcriber.answer = {{}, "unsupported", false, true};
+        const auto job = studio.finish(studio.options());
+        QCOMPARE(job->stage(), Job::Failed);
+        QVERIFY(job->failure().contains("(de)") && job->failure().contains("Whisper"));
+        JobOptions options = studio.options();
+        options.model = "nonsense";
+        QVERIFY(studio.finish(options)->failure().contains("nonsense"));
+    }
+
+    void jobFetchesTheModelsItLacks() {
+        Studio studio;
+        QTemporaryDir empty;
+        const QByteArray hash = QCryptographicHash::hash("voices", QCryptographicHash::Sha256).toHex();
+        QVERIFY(QDir(empty.path()).mkpath("models") && write(empty.filePath("models/model.gguf"), "model"));
+        studio.models = std::make_unique<ModelStore>(
+            QList<ModelFile>{{"whisper", "test-model", "model.gguf", {}, 5, {}},
+                             {"speakers", "voices", "voices.gguf", QUrl::fromLocalFile(studio.dir.filePath("models/voices.gguf")), 6, hash}},
+            empty.filePath("models"));
+        JobOptions options = studio.options();
+        QCOMPARE(studio.models->missing(options.models()), QStringList{"speakers"});
+        QVERIFY2(studio.finish(options)->stage() == Job::Done, "with a download");
+        QVERIFY(studio.models->isPresent("speakers"));
+    }
+
+    void jobPutsAnotherResolutionBesideTheFirst() {
+        Studio studio;
+        // Real pictures, since the file itself says what resolution it has.
+        for (const char *size : {"64x36", "128x72"}) {
+            QCOMPARE(QProcess::execute("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", QString("color=s=%1:d=0.2").arg(size),
+                                                  "-c:v", "ffv1", "-f", "matroska", studio.dir.filePath(size)}), 0);
+        }
+        JobOptions options = studio.options();
+        options.transcript = options.audio = false;
+        options.video = true;
+        const auto get = [&](const char *size, int width, int height) {
+            QFile::remove(studio.dir.filePath("bin/sound.wav"));
+            QFile::copy(studio.dir.filePath(size), studio.dir.filePath("bin/sound.wav"));
+            studio.describe({{"width", width}, {"height", height}});
+            return QFileInfo(studio.finish(options)->mediaPath()).fileName();
+        };
+        const QString first = QFileInfo(studio.saved(" (no sound).mkv")).fileName();
+        const QString second = QFileInfo(studio.saved(" (no sound) (72p).mkv")).fileName();
+        QCOMPARE(get("64x36", 64, 36), first);
+        QCOMPARE(get("128x72", 128, 72), second);
+        QCOMPARE(studio.files().size(), 2);
+        const int calls = studio.calls();
+        QCOMPARE(get("64x36", 64, 36), first);
+        QCOMPARE(get("128x72", 128, 72), second);
+        QCOMPARE(studio.calls(), calls + 2); // looked up, not downloaded
     }
 
     void jobDownloadsWithoutTranscribing() {
@@ -551,28 +847,48 @@ private slots:
         QTRY_COMPARE(job->progress(), 0.5);
     }
 
-    void modelIsDownloadedAndVerified() {
+    void modelsAreDownloadedAndVerified() {
         QTemporaryDir dir;
-        const QByteArray model = "a very small speech model";
-        QVERIFY(write(dir.filePath("source"), model));
-        const QByteArray hash = QCryptographicHash::hash(model, QCryptographicHash::Sha256).toHex();
-        ModelFile file{"m", "m.gguf", QUrl::fromLocalFile(dir.filePath("source")), model.size(), hash};
+        const auto file = [&](const char *key, const QByteArray &contents) {
+            write(dir.filePath(key), contents);
+            return ModelFile{key, key, QString(key) + ".gguf", QUrl::fromLocalFile(dir.filePath(key)), contents.size(),
+                             QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex()};
+        };
+        QList<ModelFile> files{file("a", "a very small speech model"), file("b", "another"), file("c", "not asked for")};
 
-        ModelStore store(file, dir.filePath("models"));
-        QVERIFY(!store.isPresent());
+        ModelStore store(files, dir.filePath("models"));
+        QCOMPARE(store.missing({"a", "b"}), (QStringList{"a", "b"}));
+        QCOMPARE(store.bytes({"a", "b"}), 32);
         QSignalSpy finished(&store, &ModelStore::finished);
-        store.download();
+        store.download({"a", "b"});
+        QCOMPARE(store.downloading(), QString("a"));
         QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(store.isPresent());
-        QCOMPARE(read(store.path()), model);
+        QVERIFY(store.isPresent("a") && store.isPresent("b") && !store.isPresent("c"));
+        QCOMPARE(read(store.path("a")), QByteArray("a very small speech model"));
+        QCOMPARE(store.downloading(), QString());
+        // Nothing left to do is done, too.
+        store.download({"a"});
+        QCOMPARE(finished.count(), 2);
 
-        file.sha256 = "0000";
-        ModelStore wrong(file, dir.filePath("other"));
+        QVERIFY(store.remove("a"));
+        QVERIFY(!store.isPresent("a") && store.isPresent("b"));
+        QVERIFY(store.remove("a") && !store.remove("nonsense"));
+        QVERIFY(!store.isPresent("nonsense"));
+
+        files[0].sha256 = "0000";
+        ModelStore wrong(files, dir.filePath("other"));
         QSignalSpy failed(&wrong, &ModelStore::failed);
-        wrong.download();
+        wrong.download({"a", "b"});
         QTRY_COMPARE(failed.count(), 1);
-        QVERIFY(!wrong.isPresent());
+        QVERIFY(!wrong.isPresent("a") && !wrong.isPresent("b"));
         QCOMPARE(QDir(dir.filePath("other")).entryList(QDir::Files), QStringList());
+
+        // Two at once would write into the same file.
+        QLockFile other(dir.filePath("other/.lock"));
+        QVERIFY(other.tryLock());
+        wrong.download({"b"});
+        QCOMPARE(failed.count(), 2);
+        QVERIFY(failed.last().first().toString().contains("Another"));
     }
 
     void modelDownloadCarriesOn() {
@@ -595,14 +911,23 @@ private slots:
         });
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("m.gguf.part"), model.left(6)));
-        ModelStore store({"m", "m.gguf", QUrl(QString("http://127.0.0.1:%1/m").arg(server.serverPort())), model.size(),
-                          QCryptographicHash::hash(model, QCryptographicHash::Sha256).toHex()},
+        ModelStore store({{"m", "m", "m.gguf", QUrl(QString("http://127.0.0.1:%1/m").arg(server.serverPort())), model.size(),
+                           QCryptographicHash::hash(model, QCryptographicHash::Sha256).toHex()}},
                          dir.path());
         QSignalSpy finished(&store, &ModelStore::finished);
-        store.download();
+        store.download({"m"});
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(asked.toLower().contains("range: bytes=6-"));
-        QCOMPARE(read(store.path()), model);
+        QCOMPARE(read(store.path("m")), model);
+    }
+
+    void knownModelsArePinned() {
+        for (const ModelFile &model : ModelStore::known()) {
+            QVERIFY(model.size > 0);
+            QCOMPARE(model.sha256.size(), 64);
+            // A revision rather than a branch, whose file may change.
+            QVERIFY(QRegularExpression("/resolve/[0-9a-f]{40}/").match(model.url.toString()).hasMatch());
+        }
     }
 
     void engineReportsABrokenModel() {
@@ -614,6 +939,8 @@ private slots:
         const auto result = engine.run(dir.filePath("broken.gguf"), std::vector<qint16>(kSampleRate), "de", cancel, [](double) {});
         QVERIFY(!result.error.isEmpty());
         QVERIFY(!result.cancelled);
+        const auto voices = engine.findSpeakers(dir.filePath("broken.gguf"), std::vector<qint16>(kSampleRate), cancel, [](double) {});
+        QVERIFY(!voices.error.isEmpty() && !voices.cancelled);
     }
 
     void transcriptNeedsAudio() {
@@ -649,11 +976,58 @@ private slots:
         QCOMPARE(Backend::shortPath(QDir::homePath() + "x"), QDir::homePath() + "x");
     }
 
+    void likingsAreRemembered() {
+        Studio studio;
+        const QString settings = studio.dir.filePath("settings.ini");
+        {
+            Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+            QCOMPARE(backend.model(), QString("whisper"));
+            QVERIFY(backend.speakers() && backend.markdown() && !backend.text() && !backend.subtitles() && backend.timestamps());
+            QCOMPARE(backend.maxResolution(), 1080);
+            backend.setMarkdown(false);
+            QVERIFY(!backend.canStart()); // a transcript in no format
+            backend.setSubtitles(true);
+            QVERIFY(backend.canStart());
+            backend.setModel("parakeet");
+            backend.setSpeakers(false);
+            backend.setTimestamps(false);
+            backend.setMaxResolution(0);
+            backend.setCompatible(true);
+            backend.setTranscript(false);
+        }
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QCOMPARE(backend.model(), QString("parakeet"));
+        QVERIFY(!backend.speakers() && !backend.markdown() && backend.subtitles() && !backend.timestamps() && backend.compatible());
+        QCOMPARE(backend.maxResolution(), 0);
+        QVERIFY(backend.transcript()); // what to make of a link starts afresh
+
+        QVERIFY(write(settings, "[General]\nmodel=speakers\n"));
+        QCOMPARE(Backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings).model(), QString("whisper"));
+    }
+
+    void modelsAreManaged() {
+        Studio studio;
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, studio.dir.filePath("settings.ini"));
+        QSignalSpy changed(&backend, &Backend::modelsChanged);
+        QCOMPARE(backend.models().size(), 3);
+        QVERIFY(backend.models()[1].toMap()["present"].toBool());
+        backend.removeModel("parakeet");
+        QVERIFY(!backend.models()[1].toMap()["present"].toBool());
+        QVERIFY(changed.count() > 0);
+        // Its address is empty here, so getting it back fails, and says so.
+        QSignalSpy problem(&backend, &Backend::problem);
+        backend.downloadModel("parakeet");
+        QTRY_COMPARE(problem.count(), 1);
+        QVERIFY(!backend.models()[1].toMap()["downloading"].toBool());
+    }
+
     void commandLineIsToldFromTheWindow() {
         QVERIFY(!isCommandLine({}));
         QVERIFY(!isCommandLine({"open"}));
         QVERIFY(!isCommandLine({"https://youtu.be/abc"}));
         QVERIFY(isCommandLine({"get", "https://youtu.be/abc"}));
+        QVERIFY(isCommandLine({"speakers", "talk.md"}));
+        QVERIFY(isCommandLine({"models"}));
         QVERIFY(isCommandLine({"--version"}));
         QVERIFY(isCommandLine({"gte"}));
     }
@@ -679,7 +1053,9 @@ private slots:
         QCOMPARE(run({"gte"}), 2);
         QCOMPARE(run({"get"}), 2);
         QCOMPARE(run({"get", "youtu.be/abc123", "--no-transcript"}), 2);
-        QCOMPARE(run({"get", "youtu.be/abc123", "--nonsense"}), 2);
+        for (const QStringList &wrong : {QStringList{"--nonsense"}, {"--format", "md,doc"}, {"--format", ""}, {"--model", "speakers"},
+                                         {"--max-resolution", "high"}})
+            QCOMPARE(run(QStringList{"get", "youtu.be/abc123"} + wrong), 2);
 
         const QStringList audio{"get", "youtu.be/abc123", "--no-transcript", "--audio", "--output-dir", studio.out};
         process.readAllStandardOutput();
@@ -689,7 +1065,7 @@ private slots:
         const QJsonObject result = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
         QCOMPARE(result.value("ok").toBool(), true);
         QCOMPARE(result.value("media").toString(), studio.saved(".opus"));
-        QVERIFY(result.value("transcript").isNull());
+        QCOMPARE(result.value("transcripts").toObject().size(), 0);
 
         studio.touch("error", "ERROR: [youtube] abc123: Private video\n");
         QCOMPARE(run(audio + QStringList{"--json"}), 1);
@@ -710,6 +1086,59 @@ private slots:
         QCOMPARE(process.exitCode(), 1);
         QVERIFY(process.readAllStandardError().contains("Stopped"));
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
+    }
+
+    void commandLineNamesSpeakers() {
+        QTemporaryDir dir;
+        const Transcript transcript{"", {{0, 2000, "Eins.", 1, {}}, {2000, 4000, "Zwei.", 2, {}}, {4000, 6000, "Drei.", 3, {}}}, {}};
+        const QString markdown = dir.filePath("t.md"), subtitles = dir.filePath("t.srt");
+        const QByteArray original = spoken(transcript, TranscriptFormat::Markdown, true).toUtf8();
+        QVERIFY(write(markdown, original) && write(subtitles, spoken(transcript, TranscriptFormat::Subtitles).toUtf8()));
+        QProcess process;
+        auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, QStringList{"speakers"} + arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        QCOMPARE(run({markdown}), 0);
+        QCOMPARE(process.readAllStandardOutput(), QByteArray("A\nB\nC\n"));
+        QCOMPARE(run({}), 2);
+        QCOMPARE(run({subtitles}), 2);
+        QCOMPARE(run({dir.filePath("t.pdf")}), 2);
+        QCOMPARE(run({markdown, "--name", "A"}), 2);
+        QCOMPARE(run({dir.filePath("none.md")}), 1);
+        // A name that isn't there changes nothing at all.
+        QCOMPARE(run({markdown, subtitles, "--name", "A=Ada", "--name", "X=Bo"}), 1);
+        QVERIFY(process.readAllStandardError().contains("\"X\""));
+        QCOMPARE(read(markdown), original);
+
+        QCOMPARE(run({markdown, subtitles, "--name", "A=Ada", "--name", "C=B"}), 0);
+        QCOMPARE(run({markdown}), 0);
+        QCOMPARE(process.readAllStandardOutput(), QByteArray("Ada\nB\n"));
+        QVERIFY(read(subtitles).contains("Ada: Eins.") && !read(subtitles).contains("C: "));
+    }
+
+    void commandLineManagesModels() {
+        QTemporaryDir dir;
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_DATA_HOME", dir.path());
+        process.setProcessEnvironment(environment);
+        auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, QStringList{"models"} + arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        QCOMPARE(run({}), 0);
+        const QByteArray list = process.readAllStandardOutput();
+        QCOMPARE(list.count('\n'), 3);
+        QCOMPARE(list.count("missing"), 3);
+        QVERIFY(QDir(dir.path()).mkpath("omatranscribe/models"));
+        const QString part = dir.filePath("omatranscribe/models/parakeet-ultra-Q8_0.gguf.part");
+        QVERIFY(write(part, "half"));
+        QCOMPARE(run({"remove", "parakeet"}), 0);
+        QVERIFY(!QFile::exists(part));
+        QCOMPARE(run({"remove"}), 2);
+        QCOMPARE(run({"download", "nonsense"}), 2);
+        QCOMPARE(run({"paint", "whisper"}), 2);
     }
 
     void themeFallsBack() {
@@ -959,6 +1388,12 @@ private slots:
         QCOMPARE(start->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
         studio.transcriber.wait = true;
+        studio.transcriber.voices.turns = {{0, 2000, 1}, {2000, 4000, 2}};
+        click(find("textBox"));
+        QVERIFY(backend.text() && find("timestampsBox")->isEnabled());
+        QVERIFY(find("modelChoice")->isVisible() && !find("resolutionChoice")->isVisible());
+        QCOMPARE(find("modelChoice")->property("displayText").toString(), QString("Whisper turbo"));
+        url->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.stage(), QString("Transcribing"));
         QTRY_VERIFY(find("stopButton")->isVisible());
@@ -980,6 +1415,38 @@ private slots:
         QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
         QVERIFY(QGuiApplication::clipboard()->text().contains("Guten Tag."));
         QCOMPARE(find("notice")->property("text").toString(), QString("Copied"));
+
+        // Naming a speaker changes the files, and the same name twice makes one.
+        QTRY_VERIFY(find("voiceName1") && find("voiceName1")->isVisible());
+        auto *second = find("voiceName1");
+        QCOMPARE(second->property("text").toString(), QString("Speaker 2"));
+        second->forceActiveFocus();
+        for (const char letter : QByteArray("Bo"))
+            QTest::keyClick(window, letter);
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(read(studio.saved(".md")).contains("**Bo** [00:00:02]"));
+        QVERIFY(read(studio.saved(".txt")).contains("] Bo: Wie geht es?"));
+        QCOMPARE(find("voiceName1"), second); // still there to type in
+        QCOMPARE(second->property("text").toString(), QString("Bo"));
+        second->setProperty("text", "Speaker 1");
+        QMetaObject::invokeMethod(second, "editingFinished");
+        QVERIFY(read(studio.saved(".txt")).contains("Speaker 1: Guten Tag. Wie geht es?"));
+        second->setProperty("text", "");
+        QMetaObject::invokeMethod(second, "editingFinished");
+        QCOMPARE(second->property("text").toString(), QString("Speaker 2"));
+
+        // The models and what they take.
+        auto *models = window->findChild<QObject *>("modelsDialog");
+        QTest::keyClick(window, Qt::Key_M, Qt::ControlModifier);
+        QTRY_VERIFY(models->property("opened").toBool());
+        auto *remove = item(models->property("contentItem").value<QQuickItem *>(), "model-parakeet");
+        QVERIFY(remove);
+        QCOMPARE(remove->property("text").toString(), QString("Remove"));
+        click(remove);
+        QVERIFY(!studio.models->isPresent("parakeet"));
+        QCOMPARE(remove->property("text").toString(), QString("Download"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!models->property("visible").toBool());
 
         // A mistake is explained in the window.
         url->setProperty("text", "nonsense");

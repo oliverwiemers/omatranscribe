@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QUrl>
+#include <algorithm>
 
 Probe readProbe(const QByteArray &json) {
     Probe probe;
@@ -23,6 +24,8 @@ Probe readProbe(const QByteArray &json) {
     video.channel = root.value("channel").toString(root.value("uploader").toString()).simplified();
     video.url = root.value("webpage_url").toString();
     video.durationMs = qint64(root.value("duration").toDouble() * 1000);
+    // A phone's upright video is 1080 wide, not 1080 high.
+    video.resolution = std::min(root.value("width").toInt(), root.value("height").toInt());
     // "de-DE" and "de" are one language to the speech models.
     video.language = root.value("language").toString().section('-', 0, 0).toLower();
     if (const QDate date = QDate::fromString(root.value("upload_date").toString(), "yyyyMMdd"); date.isValid())

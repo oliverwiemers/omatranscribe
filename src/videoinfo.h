@@ -17,6 +17,7 @@ struct VideoInfo {
     QString published; // ISO date, empty when unknown
     QString language;  // short code of the spoken language, empty when unknown
     qint64 durationMs = 0;
+    int resolution = 0; // of the picture that was asked for, like 1080; 0 without one
     QList<Chapter> chapters;
 };
 

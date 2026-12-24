@@ -5,7 +5,6 @@
 #include <QDBusMessage>
 #include <QDesktopServices>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QMetaEnum>
@@ -25,9 +24,31 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
                      : settingsFile,
                  QSettings::IniFormat),
       m_models(models), m_picker(picker), m_job(transcriber, models, tools) {
+    // How someone likes their files is remembered. What to make of a link isn't:
+    // every start offers a transcript.
     m_options.outputDirectory = m_settings.value("outputDirectory", JobOptions::defaultOutputDirectory()).toString();
+    const QString model = m_settings.value("model", m_options.model).toString();
+    if (model != "speakers" && !m_models->model(model).key.isEmpty())
+        m_options.model = model;
+    m_options.speakers = m_settings.value("speakers", m_options.speakers).toBool();
+    m_options.formats = TranscriptFormats::fromInt(m_settings.value("formats", m_options.formats.toInt()).toInt() & 7);
+    m_options.timestamps = m_settings.value("timestamps", m_options.timestamps).toBool();
+    m_options.maxResolution = m_settings.value("maxResolution", m_options.maxResolution).toInt();
+    m_options.compatible = m_settings.value("compatible", m_options.compatible).toBool();
+
+    connect(this, &Backend::optionsChanged, this, &Backend::modelsChanged);
+    connect(m_models, &ModelStore::changed, this, &Backend::modelsChanged);
+    connect(m_models, &ModelStore::progressed, this, &Backend::modelProgressChanged);
+    connect(m_models, &ModelStore::failed, this, [this](const QString &reason) {
+        // A job says so itself.
+        if (!running())
+            emit problem(reason);
+    });
     connect(&m_job, &Job::changed, this, &Backend::jobChanged);
     connect(&m_job, &Job::ended, this, [this] {
+        m_names = SpeakerNames(m_job.transcriptPaths(), m_job.speakerNames());
+        m_voices = summarizeSpeakers(m_job.transcript());
+        emit voicesChanged();
         announce();
         m_keepRunning.reset();
     });
@@ -63,13 +84,80 @@ void Backend::setKeepAudio(bool on) {
     emit optionsChanged();
 }
 
+template <typename T> void Backend::choose(T &option, const T &value, const char *key) {
+    option = value;
+    m_settings.setValue(key, value);
+    emit optionsChanged();
+}
+
+void Backend::setModel(const QString &key) { choose(m_options.model, key, "model"); }
+void Backend::setSpeakers(bool on) { choose(m_options.speakers, on, "speakers"); }
+void Backend::setTimestamps(bool on) { choose(m_options.timestamps, on, "timestamps"); }
+void Backend::setMaxResolution(int resolution) { choose(m_options.maxResolution, resolution, "maxResolution"); }
+void Backend::setCompatible(bool on) { choose(m_options.compatible, on, "compatible"); }
+
+void Backend::setFormat(TranscriptFormat format, bool on) {
+    m_options.formats.setFlag(format, on);
+    m_settings.setValue("formats", m_options.formats.toInt());
+    emit optionsChanged();
+}
+
 QString Backend::stage() const {
     return QString::fromLatin1(QMetaEnum::fromType<Job::Stage>().valueToKey(m_job.stage()));
 }
 
-bool Backend::modelPresent() const { return m_models->isPresent(); }
+QVariantList Backend::voices() const {
+    qint64 total = 0;
+    for (const SpeakerSummary &voice : m_voices)
+        total += voice.talkMs;
+    QVariantList list;
+    for (qsizetype i = 0; i < m_voices.size(); ++i)
+        list << QVariantMap{{"name", m_names.names().value(i)},
+                            {"share", total > 0 ? double(m_voices[i].talkMs) / double(total) : 0},
+                            {"sample", m_voices[i].sample}};
+    return list;
+}
 
-int Backend::modelMegabytes() const { return int(m_models->model().size / 1000000); }
+void Backend::nameVoice(int index, const QString &name) {
+    const QStringList before = m_names.names();
+    if (const QString reason = m_names.rename(index, name); !reason.isEmpty())
+        emit problem(tr("Saving the transcript failed: %1").arg(reason));
+    else if (m_names.names() != before)
+        emit named();
+    // Also when nothing changed: a field that was emptied shows its name again.
+    emit voicesChanged();
+}
+
+QVariantList Backend::models() const {
+    QVariantList list;
+    for (const ModelFile &model : m_models->models())
+        list << QVariantMap{{"key", model.key},
+                            {"megabytes", qRound(double(model.size) / 1e6)},
+                            {"present", m_models->isPresent(model.key)},
+                            {"downloading", m_models->downloading() == model.key}};
+    return list;
+}
+
+double Backend::modelProgress() const { return m_models->progress(); }
+
+int Backend::missingMegabytes() const {
+    return qRound(double(m_models->bytes(m_models->missing(m_options.models()))) / 1e6);
+}
+
+void Backend::downloadModel(const QString &key) {
+    if (!running())
+        m_models->download({key});
+}
+
+void Backend::cancelModelDownload() {
+    if (!running())
+        m_models->cancel();
+}
+
+void Backend::removeModel(const QString &key) {
+    if (!running() && !m_models->remove(key))
+        emit problem(tr("The model couldn't be removed."));
+}
 
 void Backend::start(const QString &url) {
     if (running())
@@ -77,6 +165,9 @@ void Backend::start(const QString &url) {
     m_keepRunning = std::make_unique<QEventLoopLocker>();
     JobOptions options = m_options;
     options.url = url;
+    m_names = {};
+    m_voices.clear();
+    emit voicesChanged();
     m_job.start(options);
 }
 
@@ -86,8 +177,8 @@ void Backend::chooseFolder() {
 }
 
 void Backend::openTranscript() {
-    if (!transcriptPath().isEmpty())
-        QDesktopServices::openUrl(QUrl::fromLocalFile(transcriptPath()));
+    if (!transcriptPaths().isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(transcriptPaths().constFirst()));
 }
 
 void Backend::openFolder() {
@@ -97,13 +188,14 @@ void Backend::openFolder() {
 }
 
 void Backend::copyTranscript() {
-    QFile file(transcriptPath());
-    if (transcriptPath().isEmpty() || !file.open(QIODevice::ReadOnly)) {
-        if (!transcriptPath().isEmpty())
-            emit problem(file.errorString());
+    if (transcriptPaths().isEmpty())
+        return;
+    QString text;
+    if (const QString reason = readText(transcriptPaths().constFirst(), &text); !reason.isEmpty()) {
+        emit problem(reason);
         return;
     }
-    QGuiApplication::clipboard()->setText(QString::fromUtf8(file.readAll()));
+    QGuiApplication::clipboard()->setText(text);
     emit copied();
 }
 

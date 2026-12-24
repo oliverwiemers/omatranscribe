@@ -6,7 +6,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 720
-    height: 640
+    height: 760
     minimumWidth: 520
     minimumHeight: 400
     visible: true
@@ -34,9 +34,10 @@ ApplicationWindow {
         switch (backend.stage) {
         case "LookingUp": return qsTr("Looking up the video")
         case "Downloading": return qsTr("Downloading")
-        case "FetchingModel": return qsTr("Downloading the speech model, just this once")
+        case "FetchingModel": return qsTr("Downloading the speech models, just this once")
         case "Preparing": return qsTr("Preparing the sound")
         case "Transcribing": return qsTr("Transcribing")
+        case "FindingSpeakers": return qsTr("Telling the speakers apart")
         case "Done": return qsTr("Done")
         case "Failed": return qsTr("That didn't work")
         case "Cancelled": return qsTr("Stopped")
@@ -44,18 +45,32 @@ ApplicationWindow {
         return ""
     }
     function resultText() {
+        if (!backend.canStart)
+            return backend.transcript ? qsTr("Pick at least one format for the transcript.") : qsTr("Pick at least one.")
         if (backend.transcript && backend.video)
-            return qsTr("Saves the video with sound and a Markdown transcript.")
+            return qsTr("Saves the video with sound and the transcript.")
         if (backend.transcript)
-            return backend.keepAudio ? qsTr("Saves the audio and a Markdown transcript.")
-                                     : qsTr("Saves only a Markdown transcript.")
+            return backend.keepAudio ? qsTr("Saves the audio and the transcript.") : qsTr("Saves only the transcript.")
         if (backend.audio && backend.video)
             return qsTr("Saves the video with sound.")
-        if (backend.audio)
-            return qsTr("Saves only the audio.")
-        if (backend.video)
-            return qsTr("Saves the video without sound.")
-        return qsTr("Pick at least one.")
+        return backend.video ? qsTr("Saves the video without sound.") : qsTr("Saves only the audio.")
+    }
+    function modelName(key) {
+        switch (key) {
+        case "whisper": return "Whisper turbo"
+        case "parakeet": return "Parakeet Ultra"
+        }
+        return qsTr("Speaker recognition")
+    }
+    function modelNote(key) {
+        switch (key) {
+        case "whisper": return qsTr("Most complete, 100 languages")
+        case "parakeet": return qsTr("Twice as fast, 25 languages")
+        }
+        return qsTr("Tells up to 8 voices apart")
+    }
+    function number(value) {
+        return value.toLocaleString(Qt.locale(translator.language), 'f', 0)
     }
     function fileName(path) {
         return path.substring(path.lastIndexOf("/") + 1)
@@ -68,6 +83,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+2"; enabled: !backend.running; onActivated: backend.audio = !backend.audio }
     Shortcut { sequence: "Ctrl+3"; enabled: !backend.running; onActivated: backend.video = !backend.video }
     Shortcut { sequence: "Ctrl+D"; enabled: !backend.running; onActivated: backend.chooseFolder() }
+    Shortcut { sequence: "Ctrl+M"; onActivated: modelsDialog.opened ? modelsDialog.close() : modelsDialog.open() }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.openTranscript() }
     Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openFolder() }
     Shortcut { sequence: "Ctrl+Shift+C"; onActivated: backend.copyTranscript() }
@@ -88,6 +104,7 @@ ApplicationWindow {
     Connections {
         target: backend
         function onCopied() { win.notice = qsTr("Copied"); noticeTimer.restart() }
+        function onNamed() { win.notice = qsTr("Saved in the transcript"); noticeTimer.restart() }
         function onProblem(message) { win.notice = message; noticeTimer.restart() }
     }
 
@@ -109,6 +126,25 @@ ApplicationWindow {
         flat: true
         Material.roundedScale: theme.radius
         Material.foreground: theme.accent
+    }
+
+    component Choice: ComboBox {
+        id: choice
+        // The field's own height, so a row of these and checkboxes lines up.
+        implicitHeight: 40
+        topInset: 0
+        bottomInset: 0
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: "transparent"
+            border.color: choice.activeFocus ? theme.accent : theme.colors.selection || theme.foreground
+            radius: Math.min(4, theme.radius)
+        }
+        popup.background: Rectangle {
+            color: theme.colors.lighter_background || theme.background
+            border.color: theme.colors.selection || theme.foreground
+            radius: Math.min(4, theme.radius)
+        }
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -191,6 +227,100 @@ ApplicationWindow {
 
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 12
+                visible: backend.transcript
+                enabled: !backend.running
+
+                Choice {
+                    objectName: "modelChoice"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 150
+                    readonly property list<string> keys: ["whisper", "parakeet"]
+                    model: keys.map(key => win.modelName(key) + " · " + win.modelNote(key))
+                    displayText: win.modelName(backend.model)
+                    popup.width: Math.max(width, 420)
+                    currentIndex: keys.indexOf(backend.model)
+                    onActivated: index => backend.model = keys[index]
+                    Accessible.name: qsTr("Speech model")
+                }
+                CheckBox {
+                    objectName: "speakersBox"
+                    text: qsTr("Tell speakers apart")
+                    checked: backend.speakers
+                    onToggled: backend.speakers = checked
+                }
+                PlainButton {
+                    objectName: "modelsButton"
+                    text: qsTr("Models…")
+                    onClicked: modelsDialog.open()
+                }
+            }
+
+            RowLayout {
+                Layout.leftMargin: -8
+                spacing: 20
+                visible: backend.transcript
+                enabled: !backend.running
+
+                CheckBox {
+                    objectName: "markdownBox"
+                    text: "Markdown"
+                    checked: backend.markdown
+                    onToggled: backend.markdown = checked
+                }
+                CheckBox {
+                    objectName: "textBox"
+                    text: "TXT"
+                    checked: backend.text
+                    onToggled: backend.text = checked
+                }
+                CheckBox {
+                    objectName: "subtitlesBox"
+                    text: "SRT"
+                    checked: backend.subtitles
+                    onToggled: backend.subtitles = checked
+                }
+                Item { Layout.fillWidth: true }
+                CheckBox {
+                    objectName: "timestampsBox"
+                    text: qsTr("Timestamps")
+                    // Subtitles can't be without.
+                    enabled: backend.markdown || backend.text
+                    checked: backend.timestamps
+                    onToggled: backend.timestamps = checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                visible: backend.video || (backend.audio && (!backend.transcript || backend.keepAudio))
+                enabled: !backend.running
+
+                Choice {
+                    objectName: "resolutionChoice"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 150
+                    visible: backend.video
+                    readonly property list<int> lines: [720, 1080, 1440, 2160, 0]
+                    model: lines.map(each => each ? qsTr("Up to %1p").arg(each) : qsTr("Best resolution"))
+                    currentIndex: lines.indexOf(backend.maxResolution)
+                    onActivated: index => backend.maxResolution = lines[index]
+                    Accessible.name: qsTr("Resolution")
+                }
+                CheckBox {
+                    objectName: "compatibleBox"
+                    Layout.leftMargin: backend.video ? 0 : -8
+                    // The endings of the files it makes.
+                    text: qsTr("Plays on any device (%1)").arg(backend.video ? "MP4" : "M4A")
+                    checked: backend.compatible
+                    onToggled: backend.compatible = checked
+                }
+                Item { Layout.fillWidth: !backend.video }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
                 spacing: 8
                 enabled: !backend.running
 
@@ -228,9 +358,8 @@ ApplicationWindow {
                 Label {
                     objectName: "modelNotice"
                     Layout.fillWidth: true
-                    visible: backend.transcript && !backend.modelPresent && !backend.running
-                    text: qsTr("The first transcript downloads the speech model once (%1 MB).")
-                              .arg(backend.modelMegabytes.toLocaleString(Qt.locale(translator.language), 'f', 0))
+                    visible: backend.missingMegabytes > 0 && !backend.running
+                    text: qsTr("Downloads the speech models first, once (%1 MB).").arg(win.number(backend.missingMegabytes))
                     color: win.quiet
                     wrapMode: Text.Wrap
                 }
@@ -277,8 +406,7 @@ ApplicationWindow {
                         }
                         Label {
                             visible: backend.running && backend.progress >= 0
-                            text: qsTr("%1%").arg(Math.floor(backend.progress * 100)
-                                                      .toLocaleString(Qt.locale(translator.language), 'f', 0))
+                            text: qsTr("%1%").arg(win.number(Math.floor(backend.progress * 100)))
                             color: win.quiet
                         }
                     }
@@ -310,7 +438,7 @@ ApplicationWindow {
                         }
                     }
                     Repeater {
-                        model: win.done ? [backend.transcriptPath, backend.mediaPath].filter(path => path !== "") : []
+                        model: win.done ? [...backend.transcriptPaths, backend.mediaPath].filter(path => path !== "") : []
                         delegate: Label {
                             required property string modelData
                             Layout.fillWidth: true
@@ -328,13 +456,13 @@ ApplicationWindow {
                         PlainButton {
                             objectName: "openButton"
                             text: qsTr("Open transcript")
-                            visible: backend.transcriptPath !== ""
+                            visible: backend.transcriptPaths.length > 0
                             onClicked: backend.openTranscript()
                         }
                         PlainButton {
                             objectName: "copyButton"
                             text: qsTr("Copy transcript")
-                            visible: backend.transcriptPath !== ""
+                            visible: backend.transcriptPaths.length > 0
                             onClicked: backend.copyTranscript()
                         }
                         PlainButton {
@@ -342,6 +470,62 @@ ApplicationWindow {
                             onClicked: backend.openFolder()
                         }
                         Item { Layout.fillWidth: true }
+                    }
+
+                    // Who is who, with something each one says to tell by.
+                    Label {
+                        objectName: "voicesHint"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        visible: voices.count > 0
+                        text: qsTr("Name the speakers. Two with the same name become one.")
+                        color: win.quiet
+                        wrapMode: Text.Wrap
+                    }
+                    Repeater {
+                        id: voices
+                        // The count, so a change doesn't rebuild the field someone is in.
+                        model: win.done ? backend.voices.length : 0
+                        delegate: RowLayout {
+                            id: voice
+                            required property int index
+                            readonly property var details: backend.voices[index] || { name: "", share: 0, sample: "" }
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            TextField {
+                                id: nameField
+                                objectName: "voiceName" + voice.index
+                                Layout.preferredWidth: 170
+                                implicitHeight: 40
+                                topPadding: 8
+                                bottomPadding: 8
+                                text: voice.details.name
+                                selectByMouse: true
+                                maximumLength: 60
+                                Accessible.name: qsTr("Name of the speaker")
+                                onActiveFocusChanged: if (activeFocus) selectAll()
+                                onEditingFinished: {
+                                    if (text !== voice.details.name)
+                                        backend.nameVoice(voice.index, text)
+                                    // Typing ended the binding; the name may have been tidied.
+                                    text = Qt.binding(() => voice.details.name)
+                                }
+                            }
+                            Label {
+                                Layout.preferredWidth: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: qsTr("%1%").arg(win.number(Math.round(voice.details.share * 100)))
+                                color: win.quiet
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: voice.details.sample
+                                textFormat: Text.PlainText
+                                color: win.quiet
+                                elide: Text.ElideRight
+                            }
+                        }
                     }
                 }
             }
@@ -440,6 +624,83 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: modelsDialog
+        objectName: "modelsDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        Overlay.modal: Rectangle { color: "#99000000" }
+        padding: 24
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label { text: qsTr("Speech models"); font.pixelSize: 18 }
+            Label {
+                Layout.preferredWidth: 430
+                text: qsTr("They run on this machine. A transcript downloads those it needs by itself.")
+                color: win.quiet
+                wrapMode: Text.Wrap
+            }
+            Repeater {
+                model: backend.models.length
+                delegate: RowLayout {
+                    id: entry
+                    required property int index
+                    readonly property var details: backend.models[index]
+                    Layout.fillWidth: true
+                    spacing: 16
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        // A layout grows no wider than what is in it may.
+                        Label { Layout.fillWidth: true; text: win.modelName(entry.details.key) }
+                        Label {
+                            Layout.fillWidth: true
+                            text: win.modelNote(entry.details.key)
+                            color: win.quiet
+                            font.pixelSize: 12
+                        }
+                    }
+                    Label {
+                        text: entry.details.downloading ? qsTr("%1%").arg(win.number(Math.floor(backend.modelProgress * 100)))
+                                                        : qsTr("%1 MB").arg(win.number(entry.details.megabytes))
+                        color: win.quiet
+                    }
+                    PlainButton {
+                        objectName: "model-" + entry.details.key
+                        Layout.preferredWidth: 130
+                        enabled: !backend.running
+                        text: entry.details.downloading ? qsTr("Stop") : entry.details.present ? qsTr("Remove") : qsTr("Download")
+                        onClicked: {
+                            if (entry.details.downloading)
+                                backend.cancelModelDownload()
+                            else if (entry.details.present)
+                                backend.removeModel(entry.details.key)
+                            else
+                                backend.downloadModel(entry.details.key)
+                        }
+                    }
+                }
+            }
+            PlainButton {
+                Layout.alignment: Qt.AlignRight
+                text: qsTr("Close")
+                focus: true
+                onClicked: modelsDialog.close()
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -469,6 +730,7 @@ ApplicationWindow {
                     { keys: "Ctrl+2", action: qsTr("Audio on or off") },
                     { keys: "Ctrl+3", action: qsTr("Video on or off") },
                     { keys: "Ctrl+D", action: qsTr("Change the folder") },
+                    { keys: "Ctrl+M", action: qsTr("Speech models") },
                     { keys: "Ctrl+O", action: qsTr("Open transcript") },
                     { keys: "Ctrl+Shift+C", action: qsTr("Copy transcript") },
                     { keys: "Ctrl+Shift+O", action: qsTr("Open folder") },
