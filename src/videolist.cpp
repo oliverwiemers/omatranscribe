@@ -89,6 +89,24 @@ void VideoList::clear() {
     emit currentRowChanged();
 }
 
+QString VideoList::noteOn(ListedVideo::Obstacle obstacle) {
+    switch (obstacle) {
+    case ListedVideo::None:
+        break;
+    case ListedVideo::Live:
+        return tr("Still live");
+    case ListedVideo::Upcoming:
+        return tr("Not out yet");
+    case ListedVideo::Gone:
+        return tr("Private or deleted");
+    case ListedVideo::Private:
+        return tr("Private");
+    case ListedVideo::Members:
+        return tr("Members only");
+    }
+    return {};
+}
+
 void VideoList::grow(const Collection &collection) {
     m_sections = collection.sections;
     QList<int> rows;
@@ -98,22 +116,7 @@ void VideoList::grow(const Collection &collection) {
         entry.title = video.title.isEmpty() ? video.id : video.title;
         entry.durationMs = video.durationMs;
         entry.section = video.section;
-        switch (video.obstacle) {
-        case ListedVideo::None:
-            break;
-        case ListedVideo::Live:
-            entry.note = tr("Still live");
-            break;
-        case ListedVideo::Upcoming:
-            entry.note = tr("Not out yet");
-            break;
-        case ListedVideo::Private:
-            entry.note = tr("Private or deleted");
-            break;
-        case ListedVideo::Members:
-            entry.note = tr("Members only");
-            break;
-        }
+        entry.note = noteOn(video.obstacle);
         if (video.obstacle != ListedVideo::None)
             entry.state = Unavailable;
         // Someone who wants a channel hardly means its hundreds of Shorts, but
@@ -140,14 +143,14 @@ void VideoList::compare(const Collection &collection, const JobOptions &options)
     const SavedFiles files(here.outputDirectory);
     for (int place = 0; place < m_entries.size(); ++place) {
         Entry &entry = m_entries[place];
-        if (entry.state == Unavailable)
+        const ListedVideo &video = collection.videos[place];
+        const State state = !files.missing(here, video).wantsAnything() ? There : video.canGet(bool(options.login)) ? Open : Unavailable;
+        if (state == entry.state || (state == Open && entry.state == Failed))
             continue;
-        const bool there = !files.missing(here, collection.videos[place]).wantsAnything();
-        if (there == (entry.state == There))
-            continue;
-        entry.state = there ? There : Open;
-        entry.note.clear();
-        entry.ticked = !there && entry.section == 0;
+        entry.state = state;
+        entry.note = state == There ? QString() : noteOn(video.obstacle);
+        // Not everyone with a login is a member, so those videos are to be chosen.
+        entry.ticked = state == Open && entry.section == 0 && video.obstacle == ListedVideo::None;
     }
     refresh();
 }

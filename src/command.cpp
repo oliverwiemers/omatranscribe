@@ -54,12 +54,13 @@ bool Command::running() const { return m_process; }
 void Command::stop() {
     if (!m_process || m_process->state() == QProcess::NotRunning)
         return;
-    // yt-dlp starts ffmpeg, so the signal goes to its whole session. One that
-    // doesn't take the hint is killed.
+    // yt-dlp starts ffmpeg, so the signal goes to its whole session. It is that
+    // of Ctrl+C, at which yt-dlp clears up: any other leaves its copy of a
+    // browser's cookies behind. One that doesn't take the hint is killed.
     const auto pid = pid_t(m_process->processId());
     if (pid <= 0)
         return;
-    ::kill(-pid, SIGTERM);
+    ::kill(-pid, SIGINT);
     QTimer::singleShot(3000, m_process, [process = m_process.data(), pid] {
         if (process->state() != QProcess::NotRunning)
             ::kill(-pid, SIGKILL);

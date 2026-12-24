@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(omatranscribe VERSION 0.3.0 LANGUAGES CXX)
+project(omatranscribe VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +11,8 @@ endif()
 
 include(GNUInstallDirs)
 find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
+# Browsers keep their cookies in it.
+find_package(SQLite3 REQUIRED)
 
 # transcribe.cpp runs the speech models. Its release carries the libraries but
 # no headers, so third_party has those, and both are pinned to one version: the
@@ -50,7 +52,7 @@ list(REMOVE_ITEM omatranscribe_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(omatranscribe_core STATIC ${omatranscribe_sources})
 target_include_directories(omatranscribe_core PUBLIC src)
 target_link_libraries(omatranscribe_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus transcribe)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus ${SQLite3_LIBRARIES} transcribe)
 target_compile_options(omatranscribe_core PUBLIC -Wall -Wextra)
 target_compile_definitions(omatranscribe_core PUBLIC OMATRANSCRIBE_VERSION="${PROJECT_VERSION}")
 

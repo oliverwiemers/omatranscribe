@@ -21,6 +21,7 @@
 #include <QtTest>
 #include <cmath>
 #include <signal.h>
+#include <sqlite3.h>
 
 #include "audio.h"
 #include "backend.h"
@@ -28,6 +29,7 @@
 #include "folderpicker.h"
 #include "collection.h"
 #include "job.h"
+#include "logins.h"
 #include "modelstore.h"
 #include "queue.h"
 #include "render.h"
@@ -243,6 +245,54 @@ struct Studio {
         return running;
     }
 };
+
+// A home with browsers in it, for as long as this lives.
+struct Browsers {
+    QTemporaryDir home;
+    QByteArray homeBefore = qgetenv("HOME"), desktopBefore = qgetenv("XDG_CURRENT_DESKTOP");
+    const qint64 later = QDateTime::currentSecsSinceEpoch() + 1000;
+    const QStringList login{"LOGIN_INFO", "SAPISID", "PREF"};
+
+    Browsers() {
+        qputenv("HOME", home.path().toUtf8());
+        qputenv("XDG_CURRENT_DESKTOP", "Hyprland");
+    }
+    ~Browsers() {
+        qputenv("HOME", homeBefore);
+        qputenv("XDG_CURRENT_DESKTOP", desktopBefore);
+    }
+    static QString config(const QString &path) {
+        return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + '/' + path;
+    }
+    static void execute(const QString &path, const QString &statements) {
+        QDir().mkpath(QFileInfo(path).path());
+        sqlite3 *database = nullptr;
+        sqlite3_open(path.toUtf8(), &database);
+        char *problem = nullptr;
+        if (sqlite3_exec(database, statements.toUtf8(), nullptr, nullptr, &problem) != SQLITE_OK)
+            qWarning("%s", problem);
+        sqlite3_close(database);
+    }
+    // Its times are in microseconds since 1601.
+    void chromium(const QString &profile, const QStringList &names, const QString &version = "v11", qint64 expires = 0) const {
+        QString statements = "CREATE TABLE cookies(host_key TEXT, name TEXT, encrypted_value BLOB, expires_utc INTEGER);";
+        for (const QString &name : names)
+            statements += QString("INSERT INTO cookies VALUES('.youtube.com', '%1', CAST('%2secret' AS BLOB), %3);")
+                              .arg(name, version).arg(expires ? (expires + 11644473600) * 1000000 : 0);
+        execute(config(profile) + "/Cookies", statements);
+    }
+    void firefox(const QString &folder, const QStringList &names, const QString &attributes = {}, int schema = 17, qint64 expiry = 0) const {
+        QString statements = QString("CREATE TABLE IF NOT EXISTS moz_cookies(originAttributes TEXT, name TEXT, value TEXT, host TEXT, "
+                                     "expiry INTEGER); PRAGMA user_version = %1;").arg(schema);
+        expiry = expiry ? expiry : later;
+        for (const QString &name : names)
+            statements += QString("INSERT INTO moz_cookies VALUES('%1', '%2', 'secret', '.youtube.com', %3);")
+                              .arg(attributes, name).arg(schema >= 16 ? expiry * 1000 : expiry);
+        execute(folder + "/cookies.sqlite", statements);
+    }
+};
+
+const Login kLogin{"firefox", "Firefox", "default", "firefox:/profile::none"};
 
 // Unfinished downloads that a job left behind.
 QStringList leftovers() {
@@ -675,6 +725,133 @@ private slots:
         QVERIFY(!ytDlpIsStuck("WARNING: HTTP Error 429, retrying\nERROR: [youtube] x: Video unavailable"));
     }
 
+    void browsersWithALoginAreFound() {
+        const Browsers browsers;
+        QVERIFY(findLogins().isEmpty());
+
+        const QString brave = "BraveSoftware/Brave-Browser";
+        browsers.chromium(brave + "/Default", browsers.login);
+        browsers.chromium(brave + "/Profile 2", browsers.login, "v10", browsers.later);
+        browsers.chromium(brave + "/Profile 3", browsers.login, "v11", browsers.later - 2000); // has run out
+        write(Browsers::config(brave + "/Local State"), R"({"profile": {"info_cache": {"Profile 2": {"name": "Work"}}}})");
+        browsers.chromium("chromium/Default", {"SAPISID", "PREF"}); // signed out
+        browsers.chromium("google-chrome/Default", browsers.login);
+        write(Browsers::config("microsoft-edge/Default/Cookies.txt"), "");
+        browsers.firefox(Browsers::config("mozilla/firefox/a1.default-release"), browsers.login);
+        browsers.firefox(Browsers::config("zen/b2.Default (release)"), browsers.login, "^userContextId=2");
+        // What YouTube keeps while it is embedded in another site is no login.
+        browsers.firefox(browsers.home.filePath(".librewolf/c3.default"), browsers.login, "^partitionKey=(https,example.org)");
+        QDir().mkpath(Browsers::config("mozilla/firefox/broken"));
+        write(Browsers::config("mozilla/firefox/broken/cookies.sqlite"), "not a database");
+
+        QList<Login> logins = findLogins();
+        QStringList found;
+        for (const Login &login : std::as_const(logins))
+            found << login.key + " | " + login.label() + " | " + login.cookies;
+        QCOMPARE(found, (QStringList{"brave:Default | Brave · Default | brave+gnomekeyring:" + Browsers::config(brave + "/Default"),
+                                     // This one needs no key from the keyring.
+                                     "brave:Profile 2 | Brave · Work | brave:" + Browsers::config(brave + "/Profile 2"),
+                                     "chrome | Chrome | chrome+gnomekeyring:" + Browsers::config("google-chrome/Default"),
+                                     "firefox | Firefox | firefox:" + Browsers::config("mozilla/firefox/a1.default-release") + "::none",
+                                     "zen | Zen | firefox:" + Browsers::config("zen/b2.Default (release)")}));
+        QCOMPARE(loginNamed(logins, "Firefox").key, QString("firefox"));
+        QCOMPARE(loginNamed(logins, "brave:work").key, QString("brave:Profile 2"));
+        QVERIFY(!loginNamed(logins, "brave") && !loginNamed(logins, "") && !loginNamed(logins, "chromium"));
+
+        // Older ones count in seconds. KDE's wallet yt-dlp finds by itself.
+        browsers.firefox(browsers.home.filePath(".mozilla/firefox/d4.old"), browsers.login, {}, 15);
+        browsers.firefox(browsers.home.filePath(".mozilla/firefox/e5.older"), browsers.login, {}, 15, browsers.later - 2000);
+        qputenv("XDG_CURRENT_DESKTOP", "KDE");
+        logins = findLogins();
+        QCOMPARE(loginNamed(logins, "firefox:old").key, QString("firefox:d4.old"));
+        QVERIFY(!loginNamed(logins, "firefox:older"));
+        QCOMPARE(loginNamed(logins, "chrome").cookies, "chrome:" + Browsers::config("google-chrome/Default"));
+    }
+
+    void loginsGoOnlyToYouTube() {
+        const QStringList used{"--cookies-from-browser", kLogin.cookies};
+        for (const char *url : {"https://www.youtube.com/watch?v=x", "https://youtu.be/x", "https://music.youtube.com/playlist?list=x", "https://youtube.com/@x"})
+            QCOMPARE(loginArguments(kLogin, url), used);
+        for (const char *url : {"https://vimeo.com/1", "https://youtube.com.example.org/x", "https://notyoutube.com/x", "https://example.org/youtu.be", ""})
+            QCOMPARE(loginArguments(kLogin, url), QStringList());
+        QCOMPARE(loginArguments({}, "https://youtu.be/x"), QStringList());
+    }
+
+    void loginProblemsAreExplained() {
+        QCOMPARE(loginProblem(kLogin, "WARNING: something else"), QString());
+        // Without a login these can't be about one.
+        const QString missing = "ERROR: secretstorage not available as the `secretstorage` module is not installed.";
+        QCOMPARE(loginProblem({}, missing), QString());
+        QVERIFY(loginProblem(kLogin, missing).contains("python-secretstorage"));
+        QVERIFY(loginProblem(kLogin, "WARNING: [youtube] The provided YouTube account cookies are no longer valid.").contains("no longer accepts"));
+        for (const char *output : {"WARNING: cannot decrypt v11 cookies: no key found", "ERROR: failed to read from keyring",
+                                   "ERROR: could not find firefox cookies database in '/x'"})
+            QCOMPARE(loginProblem(kLogin, output), QString("The login from Firefox couldn't be read."));
+
+        const QString video = "https://youtu.be/x", gone = "ERROR: [youtube] x: Video unavailable";
+        const QString age = "ERROR: [youtube] x: Sign in to confirm your age. Some users. Use --cookies-from-browser or --cookies for the "
+                            "authentication. See  https://e.org  for more";
+        QCOMPARE(ytDlpError(age), QString("Sign in to confirm your age. Some users."));
+        QVERIFY(wantsLogin(video, age));
+        QVERIFY(wantsLogin(video, "ERROR: [youtube] x: Join this channel to get access to members-only content like this video"));
+        QVERIFY(wantsLogin("https://www.youtube.com/playlist?list=PL1", "ERROR: [youtube:tab] PL1: YouTube said: The playlist does not exist."));
+        QVERIFY(wantsLogin("https://www.youtube.com/playlist?list=WL", ""));
+        QVERIFY(wantsLogin("https://www.youtube.com/feed/subscriptions", ""));
+        QVERIFY(!wantsLogin(video, gone));
+        QVERIFY(!wantsLogin("https://example.org/x", age));
+    }
+
+    void loginIsChecked() {
+        Studio studio;
+        LoginCheck check(studio.tools.ytDlp);
+        QSignalSpy changed(&check, &LoginCheck::changed);
+        check.start(kLogin);
+        QCOMPARE(check.state(), LoginCheck::Checking);
+        QTRY_COMPARE(check.state(), LoginCheck::Good);
+        QCOMPARE(changed.count(), 2);
+        const QByteArray call = read(studio.dir.filePath("bin/calls"));
+        QVERIFY(call.contains(" --playlist-items 0 ") && call.contains(" --cookies-from-browser firefox:/profile::none :ytfav\n"));
+
+        studio.touch("login-error", "WARNING: cannot decrypt v11 cookies: no key found\nERROR: [youtube] Login details are needed\n");
+        check.start(kLogin);
+        QTRY_COMPARE(check.state(), LoginCheck::Bad);
+        QCOMPARE(check.problem(), QString("The login from Firefox couldn't be read."));
+        studio.touch("login-error", "ERROR: [youtube:tab] LL: Failed to resolve 'www.youtube.com'\n");
+        check.start(kLogin);
+        QTRY_COMPARE(check.state(), LoginCheck::Bad);
+        QVERIFY(check.problem().contains("couldn't be checked: Failed to resolve"));
+
+        // Another choice in the middle of it: only that one counts.
+        studio.touch("hang-login");
+        const int calls = studio.calls();
+        check.start(kLogin);
+        QTRY_COMPARE(studio.calls(), calls + 1);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-login")));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/login-error")));
+        check.start({"brave", "Brave", "x", "brave:/other"});
+        QTRY_COMPARE(check.state(), LoginCheck::Good);
+        QVERIFY(read(studio.dir.filePath("bin/calls")).endsWith("brave:/other :ytfav\n"));
+        studio.touch("hang-login");
+        check.start(kLogin);
+        check.start({});
+        QCOMPARE(check.state(), LoginCheck::None);
+        QTest::qWait(300);
+        QCOMPARE(check.state(), LoginCheck::None);
+    }
+
+    void stoppingLetsYtDlpClearUp() {
+        // It does so at Ctrl+C alone, and has a copy of the cookies to remove.
+        QTemporaryDir dir;
+        Command command;
+        bool ended = false;
+        command.start("bash", {"-c", "trap 'rm \"$0\"; exit 1' INT; touch \"$0\"; echo; sleep 30 & wait", dir.filePath("copy")},
+                      [&](bool, const QByteArray &, const QString &) { ended = true; });
+        QTRY_VERIFY(QFile::exists(dir.filePath("copy")));
+        command.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(ended, 2000);
+        QVERIFY(!QFile::exists(dir.filePath("copy")));
+    }
+
     void linksTellWhatTheyLeadTo() {
         QCOMPARE(youTubeId("https://www.youtube.com/watch?v=S9K0c4mFcq8&t=3"), QString("S9K0c4mFcq8"));
         QCOMPARE(youTubeId("https://youtu.be/-7rurBIgjgw?si=x"), QString("-7rurBIgjgw"));
@@ -685,6 +862,7 @@ private slots:
 
         QVERIFY(isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8&list=PLav47"));
         QVERIFY(isInPlaylist("https://youtu.be/S9K0c4mFcq8?list=PLav47"));
+        QVERIFY(isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8&list=WL"));
         QVERIFY(!isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8"));
         QVERIFY(!isInPlaylist("https://www.youtube.com/playlist?list=PLav47")); // nothing but one
         QVERIFY(!isInPlaylist("https://www.youtube.com/watch?v=S9K0c4mFcq8&list=RDS9K0c4mFcq8"));
@@ -705,17 +883,30 @@ private slots:
         QVERIFY(channel.add(listed("d", "Mitglieder", members)));
         QVERIFY(channel.add(listed("e", "Kurz", shorts)));
         QVERIFY(!channel.add("not json"));
+        QJsonObject own = onTab("videos");
+        own["availability"] = "private";
+        QVERIFY(channel.add(listed("f", "Nur für mich", own)));
+        QVERIFY(channel.add(listed("g", "[Private video]", own)));
         // The channel, not its first tab.
         QCOMPARE(channel.id, QString("@kanal"));
         QCOMPARE(channel.title, QString("Der Kanal"));
         QCOMPARE(channel.url, QString("https://www.youtube.com/@kanal"));
         QCOMPARE(channel.sections, (QStringList{"videos", "streams", "shorts"}));
-        QCOMPARE(channel.videos.size(), 5);
+        QCOMPARE(channel.videos.size(), 7);
         QCOMPARE(channel.videos[0].title, QString("Erstes Video"));
         QCOMPARE(channel.videos[0].durationMs, 60000);
         QCOMPARE(channel.videos[1].obstacle, ListedVideo::Live);
         QCOMPARE(channel.videos[2].obstacle, ListedVideo::Upcoming);
         QCOMPARE(channel.videos[3].obstacle, ListedVideo::Members);
+        QCOMPARE(channel.videos[5].obstacle, ListedVideo::Private);
+        QCOMPARE(channel.videos[6].obstacle, ListedVideo::Gone);
+        QString anyone, withLogin;
+        for (const ListedVideo &video : std::as_const(channel.videos)) {
+            anyone += video.canGet(false) ? video.id : "";
+            withLogin += video.canGet(true) ? video.id : "";
+        }
+        QCOMPARE(anyone, QString("ae"));
+        QCOMPARE(withLogin, QString("adef"));
         QCOMPARE(channel.videos[4].section, 2);
         QCOMPARE(channel.videos[4].durationMs, 0);
 
@@ -855,13 +1046,35 @@ private slots:
         QVERIFY(queue.failure().contains("Something new"));
     }
 
+    void queueGoesOnPastMembersVideos() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c", "d", "e", "f"};
+        Collection list;
+        for (const QString &id : ids)
+            list.add(listed(id, "Video " + id, id == "f" ? QJsonObject() : QJsonObject{{"availability", "subscriber_only"}}));
+        studio.list(ids);
+        for (const QString &id : ids.mid(0, 5))
+            studio.touch("error-" + id, "ERROR: [youtube] x: Join this channel to get access to members-only content\n");
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended);
+        JobOptions options = studio.options();
+        options.login = kLogin;
+        queue.setPace({0, 60000}, {6, 60000}); // the account's is what counts
+        queue.start(options, list, {0, 1, 2, 3, 4, 5});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.failed(), 5);
+        QVERIFY(studio.has("f", ".md"));
+    }
+
     void queueTakesItsTime() {
         Studio studio;
         studio.list({"a", "b", "c"});
         const auto job = studio.job();
         Queue queue(job.get());
         QSignalSpy ended(&queue, &Queue::ended);
-        queue.setPace({2, 1500});
+        queue.setPace({2, 1500}, {0, 0});
         queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
         QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
         QCOMPARE(queue.saved(), 2);
@@ -871,7 +1084,7 @@ private slots:
 
         // Stopping doesn't wait for the pause to be over.
         QVERIFY(QDir(studio.folder()).removeRecursively());
-        queue.setPace({1, 60000});
+        queue.setPace({1, 60000}, {0, 0});
         queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
         QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
         queue.cancel();
@@ -917,7 +1130,7 @@ private slots:
 
         studio.list({"a", "b", "c"});
         studio.touch("hang-list");
-        reader.start("https://e.org", 2); // no more than asked for
+        reader.start("https://e.org", {}, 2); // no more than asked for
         QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 3000);
         QCOMPARE(reader.collection().videos.size(), 2);
         QVERIFY(reader.failure().isEmpty() && !reader.stopped());
@@ -936,7 +1149,24 @@ private slots:
         studio.touch("list.jsonl");
         reader.start("https://e.org");
         QTRY_COMPARE(ended.count(), 5);
-        QVERIFY(reader.failure().contains("no videos"));
+        QVERIFY(reader.failure().contains("no videos") && !reader.wantsLogin());
+
+        // "Watch later" is empty for anyone else. A login that is of no use is
+        // told about, whatever there is to see without it.
+        const QString later = "https://www.youtube.com/playlist?list=WL";
+        reader.start(later);
+        QTRY_COMPARE(ended.count(), 6);
+        QVERIFY(reader.wantsLogin());
+        QVERIFY(!read(studio.dir.filePath("bin/calls")).contains("--cookies"));
+        studio.list({"a"});
+        reader.start(later, kLogin);
+        QTRY_COMPARE(ended.count(), 7);
+        QVERIFY(reader.failure().isEmpty() && !reader.wantsLogin());
+        QVERIFY(read(studio.dir.filePath("bin/calls")).contains("--cookies-from-browser firefox:/profile::none"));
+        studio.touch("warning", "WARNING: The provided YouTube account cookies are no longer valid.\n");
+        reader.start(later, kLogin);
+        QTRY_COMPARE(ended.count(), 8);
+        QVERIFY(reader.failure().contains("no longer accepts") && !reader.wantsLogin());
     }
 
     void videoListIsTicked() {
@@ -993,6 +1223,29 @@ private slots:
         options.formats |= TranscriptFormat::Text;
         list.compare(channel, options);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
+
+        // A login may open members' videos, but isn't one's membership.
+        QJsonObject members = onTab("videos");
+        members["availability"] = "subscriber_only";
+        channel.add(listed("m", "Für Mitglieder", members));
+        list.grow(channel);
+        list.compare(channel, options);
+        const auto state = [&](int place) { return list.data(list.index(place), VideoList::StateRole).toInt(); };
+        list.toggle(5);
+        QCOMPARE(state(5), int(VideoList::Unavailable));
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
+        options.login = kLogin;
+        list.compare(channel, options);
+        QCOMPARE(state(5), int(VideoList::Open));
+        QCOMPARE(state(3), int(VideoList::Unavailable)); // still live
+        QCOMPARE(list.data(list.index(5), VideoList::NoteRole).toString(), QString("Members only"));
+        QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
+        list.toggle(5);
+        QVERIFY(list.tickedPlaces().contains(5));
+        options.login = {};
+        list.compare(channel, options);
+        QCOMPARE(state(5), int(VideoList::Unavailable));
+        QVERIFY(!list.tickedPlaces().contains(5));
 
         list.setState(2, VideoList::Working);
         QCOMPARE(list.currentRow(), 2);
@@ -1204,6 +1457,37 @@ private slots:
         QCOMPARE(leftovers(), QStringList());
     }
 
+    void jobUsesTheLogin() {
+        Studio studio;
+        JobOptions options = studio.options();
+        options.login = kLogin;
+        QCOMPARE(studio.finish(options)->stage(), Job::Done);
+        const QByteArray calls = read(studio.dir.filePath("bin/calls"));
+        QCOMPARE(calls.count("--cookies-from-browser firefox:/profile::none "), 2);
+        // Another site has no business with it.
+        options.url = "https://example.org/abc123";
+        QCOMPARE(studio.finish(options)->stage(), Job::Done);
+        QCOMPARE(read(studio.dir.filePath("bin/calls")).count("--cookies-from-browser"), 2);
+
+        // yt-dlp would go on without it, which isn't what was asked for.
+        QVERIFY(QDir(studio.out).removeRecursively());
+        options.url = "https://youtu.be/abc123";
+        studio.touch("warning", "WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have\n");
+        auto job = studio.finish(options);
+        QCOMPARE(job->stage(), Job::Failed);
+        QVERIFY(job->failure().contains("no longer accepts the login from Firefox"));
+        QVERIFY(job->isStuck() && !job->wantsLogin());
+        QCOMPARE(studio.files(), QStringList());
+
+        // And without one it says where one could help.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/warning")));
+        studio.touch("error", "ERROR: [youtube] abc123: Sign in to confirm your age. Use --cookies-from-browser\n");
+        job = studio.finish(studio.options());
+        QCOMPARE(job->failure(), QString("Sign in to confirm your age."));
+        QVERIFY(job->wantsLogin() && !job->isStuck());
+        QVERIFY(!studio.finish(options)->wantsLogin());
+    }
+
     void jobStopsWhileDownloading() {
         Studio studio;
         studio.touch("hang");
@@ -1393,6 +1677,48 @@ private slots:
         QCOMPARE(Backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings).model(), QString("whisper"));
     }
 
+    void backendTellsWhenTheLoginIsLost() {
+        Studio studio;
+        const Browsers browsers;
+        browsers.firefox(Browsers::config("mozilla/firefox/a1.default"), browsers.login);
+        studio.list({"a", "b"});
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, studio.dir.filePath("settings.ini"));
+        backend.setSpeakers(false);
+        backend.setLogin("firefox");
+        QCOMPARE(backend.login(), QString()); // not looked for yet
+        backend.findLogins();
+        backend.setLogin("firefox");
+        QCOMPARE(backend.login(), QString("firefox"));
+        QTRY_COMPARE(backend.loginState(), QString("Good"));
+
+        // The videos anyone can see are there, and can be had without it.
+        studio.touch("warning", "WARNING: The provided YouTube account cookies are no longer valid.\n");
+        const QString link = "https://www.youtube.com/watch?v=S9K0c4mFcq8&list=PL1";
+        backend.start(link, true);
+        QTRY_COMPARE(backend.stage(), QString("Failed"));
+        QVERIFY(!backend.running() && backend.failure().contains("no longer accepts"));
+        QCOMPARE(backend.list()->ticked(), 2);
+        backend.setLogin("");
+        studio.transcriber.wait = true;
+        backend.start(link, true);
+        QTRY_COMPARE(backend.stage(), QString("Transcribing"));
+        QVERIFY(backend.failure().isEmpty());
+        studio.transcriber.wait = false;
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+
+        // Signed out in the browser since it was chosen.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/warning")));
+        backend.setLogin("firefox");
+        QVERIFY(QDir(Browsers::config("mozilla")).removeRecursively());
+        QTRY_COMPARE(backend.loginState(), QString("Good"));
+        const int calls = studio.calls();
+        QSignalSpy problem(&backend, &Backend::problem);
+        backend.start("https://youtu.be/a");
+        QCOMPARE(problem.count(), 1);
+        QVERIFY(!backend.running() && backend.login().isEmpty());
+        QCOMPARE(studio.calls(), calls);
+    }
+
     void modelsAreManaged() {
         Studio studio;
         Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, studio.dir.filePath("settings.ini"));
@@ -1417,6 +1743,7 @@ private slots:
         QVERIFY(isCommandLine({"speakers", "talk.md"}));
         QVERIFY(isCommandLine({"list", "https://youtu.be/abc"}));
         QVERIFY(isCommandLine({"models"}));
+        QVERIFY(isCommandLine({"browsers"}));
         QVERIFY(isCommandLine({"--version"}));
         QVERIFY(isCommandLine({"gte"}));
     }
@@ -1547,6 +1874,58 @@ private slots:
         QCOMPARE(process.exitCode(), 1);
         QVERIFY(process.readAllStandardError().contains("Stopped"));
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
+    }
+
+    void commandLineUsesALogin() {
+        Studio studio;
+        const Browsers browsers;
+        const QString config = browsers.home.filePath("config");
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_CONFIG_HOME", config);
+        process.setProcessEnvironment(environment);
+        QByteArray output, errors;
+        const auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            const bool ended = process.waitForFinished(15000);
+            output = process.readAllStandardOutput();
+            errors = process.readAllStandardError();
+            return ended ? process.exitCode() : -1;
+        };
+        const QStringList sound{"get", "youtu.be/abc123", "--no-transcript", "--audio", "--output-dir", studio.out};
+
+        QCOMPARE(run({"browsers"}), 0);
+        QVERIFY(output.isEmpty() && errors.contains("No browser"));
+        QCOMPARE(run(sound + QStringList{"--browser", "firefox"}), 2);
+        QVERIFY(errors.contains("no browser here is signed in"));
+
+        browsers.firefox(config + "/mozilla/firefox/a1.default", browsers.login);
+        browsers.firefox(config + "/zen/b2.Work", browsers.login);
+        QCOMPARE(run({"browsers"}), 0);
+        QCOMPARE(output, QByteArray("firefox\tFirefox\tdefault\nzen\tZen\tWork\n"));
+        QCOMPARE(run({"browsers", "--json"}), 0);
+        QCOMPARE(QJsonDocument::fromJson(output).array()[1].toObject().value("name").toString(), QString("zen"));
+        QCOMPARE(run({"browsers", "firefox"}), 2);
+        QCOMPARE(run(sound + QStringList{"--browser", "brave"}), 2);
+        QVERIFY(errors.contains("\"firefox\", \"zen\""));
+
+        QCOMPARE(run(sound + QStringList{"--browser", "zen"}), 0);
+        const QByteArray cookies = "--cookies-from-browser firefox:" + config.toUtf8() + "/zen/b2.Work::none";
+        QCOMPARE(read(studio.dir.filePath("bin/calls")).count(cookies), 2);
+        QCOMPARE(run({"list", "https://www.youtube.com/playlist?list=WL"}), 1);
+        QVERIFY(errors.contains("--browser NAME"));
+        QJsonObject members{{"availability", "subscriber_only"}};
+        studio.touch("list.jsonl", listed("a", "A") + listed("m", "M", members));
+        const auto unavailable = [&] {
+            return QJsonDocument::fromJson(output).object().value("videos").toArray()[1].toObject().value("unavailable").toString();
+        };
+        QCOMPARE(run({"list", "https://www.youtube.com/playlist?list=PL1", "--json"}), 0);
+        QCOMPARE(unavailable(), QString("Members only"));
+        QCOMPARE(run({"list", "https://www.youtube.com/playlist?list=PL1", "--json", "--browser", "zen"}), 0);
+        QCOMPARE(unavailable(), QString());
+        QCOMPARE(read(studio.dir.filePath("bin/calls")).count(cookies), 3);
     }
 
     void commandLineNamesSpeakers() {
@@ -1792,6 +2171,7 @@ private slots:
     void windowTakesALinkToATranscript() {
         // A temp language and theme, so the test never depends on the desktop's.
         Studio studio;
+        const Browsers browsers;
         Translator translator(studio.dir.filePath("language"));
         QCoreApplication::installTranslator(&translator);
         Theme theme(studio.dir.path());
@@ -1914,6 +2294,45 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
         QTRY_VERIFY(find("failure")->isVisible());
         QVERIFY(find("failure")->property("text").toString().contains("isn't a link"));
+
+        // Browsers are looked for only when their list is opened.
+        auto *logins = find("loginChoice"), *loginNote = find("loginNote");
+        auto *loginList = logins->property("popup").value<QObject *>();
+        browsers.firefox(Browsers::config("mozilla/firefox/a1.default"), browsers.login);
+        QVERIFY(backend.logins().isEmpty() && !loginNote->isVisible());
+        QCOMPARE(logins->property("displayText").toString(), QString("Without a login"));
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QTRY_VERIFY(loginList->property("opened").toBool());
+        QCOMPARE(logins->property("count").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.login(), QString("firefox"));
+        QCOMPARE(logins->property("displayText").toString(), QString("Firefox"));
+        QCOMPARE(loginNote->property("text").toString(), QString("Checking the login"));
+        QTRY_COMPARE(backend.loginState(), QString("Good"));
+        QVERIFY(loginNote->isVisible() && loginNote->property("text").toString().startsWith("Signed in."));
+        QTRY_VERIFY(!loginList->property("visible").toBool());
+        // Choosing it again checks it again.
+        studio.touch("login-error", "ERROR: secretstorage not available\n");
+        backend.setLogin("firefox");
+        QTRY_COMPARE(backend.loginState(), QString("Bad"));
+        QVERIFY(loginNote->property("text").toString().contains("python-secretstorage"));
+        // One that was signed out since is no choice any more.
+        QVERIFY(QDir(browsers.home.path()).removeRecursively());
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QTRY_VERIFY(loginList->property("opened").toBool());
+        QCOMPARE(backend.login(), QString());
+        QCOMPARE(logins->property("displayText").toString(), QString("Without a login"));
+        QCOMPARE(loginNote->property("text").toString(), QString("No browser is signed in to YouTube."));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!loginList->property("visible").toBool());
+        // What only a login opens says so.
+        studio.touch("error", "ERROR: [youtube] abc123: Sign in to confirm your age\n");
+        url->setProperty("text", "https://youtu.be/abc123");
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QTRY_COMPARE(find("failure")->property("text").toString(),
+                     QString("Sign in to confirm your age. It may work with a login: choose a browser that is signed in to YouTube."));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error")));
 
         // A playlist shows its videos first, all ticked.
         studio.list({"a", "b", "c"});

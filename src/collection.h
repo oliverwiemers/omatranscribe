@@ -7,10 +7,13 @@
 #include <QString>
 
 #include "command.h"
+#include "logins.h"
 
 // A video as a playlist or a channel lists it, before it was looked up itself.
 struct ListedVideo {
-    enum Obstacle { None, Live, Upcoming, Private, Members };
+    // Private is one's own or shared with someone, Gone is private or deleted
+    // for whoever asked.
+    enum Obstacle { None, Live, Upcoming, Gone, Private, Members };
 
     QString id;
     QString title; // some sites list none
@@ -18,6 +21,9 @@ struct ListedVideo {
     qint64 durationMs = 0; // 0 when the list doesn't say, as with Shorts
     int section = 0;       // into Collection::sections
     Obstacle obstacle = None;
+
+    // Whether it can be had, or with a login at least tried.
+    bool canGet(bool withLogin) const { return obstacle == None || (withLogin && (obstacle == Private || obstacle == Members)); }
 };
 
 // A playlist, or everything on a channel. Without an id it is just some links.
@@ -41,6 +47,7 @@ private:
 // Whether the link is to a video as part of a playlist, so it can mean either.
 bool isInPlaylist(const QString &url);
 
+bool isYouTube(const QString &url);
 // The id in a link to a YouTube video, or nothing.
 QString youTubeId(const QString &url);
 
@@ -53,14 +60,15 @@ public:
     explicit CollectionReader(const QString &ytDlp, QObject *parent = nullptr);
 
     // At most the first this many, or all with 0.
-    void start(const QString &url, int most = 0);
+    void start(const QString &url, const Login &login = {}, int most = 0);
     // Keeps what has arrived, and ends.
     void stop();
 
     bool running() const { return m_command.running(); }
     const Collection &collection() const { return m_collection; }
-    // Empty when there are videos.
+    // Empty when there are videos, and the login was of use.
     QString failure() const { return m_failure; }
+    bool wantsLogin() const { return m_wantsLogin; }
     bool stopped() const { return m_stopped; }
 
 signals:
@@ -70,7 +78,7 @@ signals:
 private:
     QString m_ytDlp;
     int m_most = 0;
-    bool m_onlyLists = false, m_stopped = false;
+    bool m_onlyLists = false, m_stopped = false, m_wantsLogin = false;
     Collection m_collection;
     QString m_failure;
     Command m_command;

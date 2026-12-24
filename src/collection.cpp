@@ -57,7 +57,9 @@ bool Collection::add(const QByteArray &json) {
         video.obstacle = ListedVideo::Upcoming;
     else if (availability == "subscriber_only" || availability == "premium_only")
         video.obstacle = ListedVideo::Members;
-    else if (availability == "private" || video.title == "[Private video]" || video.title == "[Deleted video]")
+    else if (video.title == "[Private video]" || video.title == "[Deleted video]")
+        video.obstacle = ListedVideo::Gone;
+    else if (availability == "private")
         video.obstacle = ListedVideo::Private;
     videos << video;
     return true;
@@ -66,18 +68,21 @@ bool Collection::add(const QByteArray &json) {
 bool isInPlaylist(const QString &url) {
     const QUrl link(url);
     const QString list = QUrlQuery(link).queryItemValue("list");
-    // The mixes YouTube makes up ("RD…") aren't lists yt-dlp can read, and
-    // "Watch later" needs signing in.
-    return !list.isEmpty() && !list.startsWith("RD") && list != "WL" && list != "LL" && !youTubeId(url).isEmpty();
+    // The mixes YouTube makes up ("RD…") aren't lists yt-dlp can read.
+    return !list.isEmpty() && !list.startsWith("RD") && !youTubeId(url).isEmpty();
+}
+
+bool isYouTube(const QString &url) {
+    static const QRegularExpression host("^(?:(?:[\\w-]+\\.)?youtube(?:-nocookie)?\\.com|youtu\\.be)$");
+    return host.match(QUrl(url).host()).hasMatch();
 }
 
 QString youTubeId(const QString &url) {
-    static const QRegularExpression host("^(?:(?:www|m|music)\\.)?youtube(?:-nocookie)?\\.com$"), id("^[\\w-]{11}$"),
-        path("^/(?:shorts|live|embed|v)/([\\w-]{11})$"), shortPath("^/([\\w-]{11})$");
+    static const QRegularExpression id("^[\\w-]{11}$"), path("^/(?:shorts|live|embed|v)/([\\w-]{11})$"), shortPath("^/([\\w-]{11})$");
     const QUrl link(url);
     if (link.host() == "youtu.be")
         return shortPath.match(link.path()).captured(1);
-    if (!host.match(link.host()).hasMatch())
+    if (!isYouTube(url))
         return {};
     const QString named = QUrlQuery(link).queryItemValue("v");
     return id.match(named).hasMatch() ? named : path.match(link.path()).captured(1);
@@ -85,28 +90,32 @@ QString youTubeId(const QString &url) {
 
 CollectionReader::CollectionReader(const QString &ytDlp, QObject *parent) : QObject(parent), m_ytDlp(ytDlp) {}
 
-void CollectionReader::start(const QString &url, int most) {
+void CollectionReader::start(const QString &url, const Login &login, int most) {
     if (running())
         return;
     m_collection = {};
     m_failure.clear();
     m_most = most;
-    m_onlyLists = m_stopped = false;
-    const QStringList arguments = ytDlpBasics() + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j", "--", url};
+    m_onlyLists = m_stopped = m_wantsLogin = false;
+    const QStringList arguments = ytDlpBasics() + loginArguments(login, url)
+        + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j", "--", url};
     m_command.start(
         m_ytDlp, arguments,
-        [this](bool, const QByteArray &, const QString &errors) {
+        [this, url, login](bool, const QByteArray &, const QString &errors) {
+            if (m_stopped)
+                m_failure = m_collection.videos.isEmpty() ? tr("Stopped") : QString();
+            else if (const QString problem = loginProblem(login, errors); !problem.isEmpty())
+                m_failure = problem;
             // One tab of a channel can fail and the others not.
-            if (!m_collection.videos.isEmpty())
+            else if (!m_collection.videos.isEmpty())
                 m_failure.clear();
-            else if (m_stopped)
-                m_failure = tr("Stopped");
             else if (m_onlyLists)
                 m_failure = tr("This page lists playlists. Paste the link of one of them.");
             else if (errors.contains("ERROR: "))
                 m_failure = ytDlpError(errors);
             else
                 m_failure = tr("There are no videos on this page.");
+            m_wantsLogin = !m_failure.isEmpty() && !m_stopped && !login && ::wantsLogin(url, errors);
             emit ended();
         },
         [this](const QByteArray &line) {

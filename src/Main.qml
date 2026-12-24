@@ -70,6 +70,16 @@ ApplicationWindow {
             return qsTr("Saves the video with sound.")
         return backend.video ? qsTr("Saves the video without sound.") : qsTr("Saves only the audio.")
     }
+    function loginNote() {
+        switch (backend.loginState) {
+        // Of interest to who just looked for one.
+        case "Nowhere": return loginChoice.activeFocus ? qsTr("No browser is signed in to YouTube.") : ""
+        case "Checking": return qsTr("Checking the login")
+        case "Good": return qsTr("Signed in. YouTube can suspend an account that downloads a lot, so a list starts a video every 10 seconds at most.")
+        case "Bad": return backend.loginProblem
+        }
+        return ""
+    }
     function sectionName(name) {
         switch (name) {
         case "videos": return qsTr("Videos")
@@ -117,6 +127,14 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+2"; enabled: !backend.running; onActivated: backend.audio = !backend.audio }
     Shortcut { sequence: "Ctrl+3"; enabled: !backend.running; onActivated: backend.video = !backend.video }
     Shortcut { sequence: "Ctrl+D"; enabled: !backend.running; onActivated: backend.chooseFolder() }
+    Shortcut {
+        sequence: "Ctrl+B"
+        enabled: !backend.running
+        onActivated: {
+            loginChoice.forceActiveFocus()
+            loginChoice.popup.open()
+        }
+    }
     Shortcut { sequence: "Ctrl+M"; onActivated: modelsDialog.opened ? modelsDialog.close() : modelsDialog.open() }
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.openTranscript() }
     Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openFolder() }
@@ -204,19 +222,53 @@ ApplicationWindow {
             width: Math.min(600, win.width - 64)
             spacing: 12
 
-            TextField {
-                id: urlField
-                objectName: "urlField"
+            RowLayout {
                 Layout.fillWidth: true
-                placeholderText: qsTr("Link to a video, playlist or channel")
-                text: initialUrl
-                focus: true
-                enabled: !backend.running
-                selectByMouse: true
-                inputMethodHints: Qt.ImhUrlCharactersOnly
-                // A link reads left to right in every language.
-                horizontalAlignment: TextInput.AlignLeft
-                onAccepted: win.start()
+                spacing: 12
+
+                TextField {
+                    id: urlField
+                    objectName: "urlField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Link to a video, playlist or channel")
+                    text: initialUrl
+                    focus: true
+                    enabled: !backend.running
+                    selectByMouse: true
+                    inputMethodHints: Qt.ImhUrlCharactersOnly
+                    // A link reads left to right in every language.
+                    horizontalAlignment: TextInput.AlignLeft
+                    onAccepted: win.start()
+                }
+                // Whose eyes the link is seen with.
+                Choice {
+                    id: loginChoice
+                    objectName: "loginChoice"
+                    Layout.preferredWidth: 180
+                    Layout.preferredHeight: urlField.height
+                    visible: !win.working
+                    enabled: !backend.running
+                    model: [qsTr("Without a login"), ...backend.logins.map(login => login.label)]
+                    currentIndex: backend.logins.findIndex(login => login.key === backend.login) + 1
+                    onActivated: index => backend.login = index > 0 ? backend.logins[index - 1].key : ""
+                    popup.width: Math.max(width, 280)
+                    popup.x: win.rightToLeft ? 0 : width - popup.width
+                    Accessible.name: qsTr("YouTube login")
+                    // Browsers are looked at only now, and again each time.
+                    Connections {
+                        target: loginChoice.popup
+                        function onAboutToShow() { backend.findLogins() }
+                    }
+                }
+            }
+            Label {
+                objectName: "loginNote"
+                Layout.fillWidth: true
+                visible: text !== "" && !win.working
+                text: win.loginNote()
+                textFormat: Text.PlainText
+                color: backend.loginState === "Bad" ? win.wrong : win.quiet
+                wrapMode: Text.Wrap
             }
 
             // A link copied while watching a playlist means either.
@@ -232,7 +284,8 @@ ApplicationWindow {
             RowLayout {
                 // A checkbox pads its box; this lines it up with the field.
                 Layout.leftMargin: -8
-                spacing: 20
+                // The widest row, which would push the others out of a narrow window.
+                spacing: win.width < 600 ? 8 : 20
                 enabled: !backend.running
 
                 CheckBox {
@@ -1025,6 +1078,7 @@ ApplicationWindow {
                     { keys: "Ctrl+2", action: qsTr("Audio on or off") },
                     { keys: "Ctrl+3", action: qsTr("Video on or off") },
                     { keys: "Ctrl+D", action: qsTr("Change the folder") },
+                    { keys: "Ctrl+B", action: qsTr("Use the YouTube login of a browser") },
                     { keys: "Ctrl+M", action: qsTr("Speech models") },
                     { keys: "Ctrl+F", action: qsTr("Filter the list") },
                     { keys: "Ctrl+R", action: qsTr("Reload the list") },

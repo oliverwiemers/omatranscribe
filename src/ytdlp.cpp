@@ -12,11 +12,12 @@ const QStringList &ytDlpBasics() {
 }
 
 QString ytDlpError(const QString &output) {
-    static const QRegularExpression prefix("^ERROR: (?:\\[[^\\]]+\\]\\s*)?(?:[\\w-]+: )?");
+    // It ends some with advice for its own command line.
+    static const QRegularExpression prefix("^ERROR: (?:\\[[^\\]]+\\]\\s*)?(?:[\\w-]+: )?"), advice("\\s*Use --cookies.*$");
     QString reason;
     for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
         if (line.startsWith("ERROR: "))
-            reason = line.trimmed().remove(prefix);
+            reason = line.trimmed().remove(prefix).remove(advice);
     return reason.isEmpty() ? output.trimmed().section('\n', -1) : reason;
 }
 

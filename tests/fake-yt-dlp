@@ -6,8 +6,18 @@
 # With a list.jsonl it knows a list too, and any video in that as one like
 # info.json with its own id. "error-ID" is for one of them alone, and a
 # "hang-list" file keeps the list from ending.
+#
+# Whether a login holds is up to "login-error", what it complains about then, and
+# a "warning" file is what it mutters about everything it does.
 here="$(dirname "$0")"
 printf '%s\n' "$*" >> "$here/calls"
+[[ -f "$here/warning" ]] && cat "$here/warning" >&2
+if [[ "${!#}" == ":ytfav" ]]; then
+  [[ -f "$here/hang-login" ]] && sleep 30
+  [[ -f "$here/login-error" ]] && { cat "$here/login-error" >&2; exit 1; }
+  echo '{"_type": "playlist"}'
+  exit
+fi
 if [[ " $* " == *" --lazy-playlist "* ]]; then
   cat "$here/list.jsonl" 2>/dev/null || { echo "ERROR: [youtube:tab] x: No such list" >&2; exit 1; }
   [[ -f "$here/hang-list" ]] && sleep 30

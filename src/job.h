@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "command.h"
+#include "logins.h"
 #include "render.h"
 #include "transcriber.h"
 #include "videoinfo.h"
@@ -18,6 +19,7 @@ class QThread;
 
 struct JobOptions {
     QString url;
+    Login login; // for YouTube
     bool transcript = true;
     bool audio = true;
     bool video = false;
@@ -85,6 +87,8 @@ public:
     bool isCollection() const { return m_isCollection; }
     // It failed at something that would fail the next video too.
     bool isStuck() const { return m_isStuck; }
+    // It had no login, and failed at something that may take one.
+    bool wantsLogin() const { return m_wantsLogin; }
     QStringList warnings() const { return m_warnings; }
 
     // name is the file's, without an ending.
@@ -114,6 +118,10 @@ private:
     void setStage(Stage stage);
     void setProgress(double progress);
     void fail(const QString &reason, bool stuck = false);
+    // Fails, and is true, if yt-dlp couldn't use the login.
+    bool lostLogin(const QString &errors);
+    // With what yt-dlp said.
+    void failedToLoad(const QString &errors);
     void end(Stage stage);
     QString baseName() const;
     QString existingMedia(const QString &name) const;
@@ -129,7 +137,7 @@ private:
     Transcript m_transcript;
     QString m_mediaPath, m_failure;
     QStringList m_transcriptPaths, m_warnings;
-    bool m_reusedMedia = false, m_isCollection = false, m_isStuck = false;
+    bool m_reusedMedia = false, m_isCollection = false, m_isStuck = false, m_wantsLogin = false;
 
     std::unique_ptr<QTemporaryDir> m_work;
     Command m_command;

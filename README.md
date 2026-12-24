@@ -16,7 +16,9 @@ Paste the link of a video, a playlist or a channel and get what is said in it as
 - **Nothing encoded twice.** Audio stays the original Opus, video is AV1 where YouTube has it, up to the resolution you pick, in Matroska. Or pick H.264 and AAC in MP4, which play on any device.
 - **Nothing replaced, nothing done twice.** Files that are already there are used again. A list skips the videos it has, so starting it again goes on where it stopped, or gets what is new on a channel.
 
-Signing in with a browser's cookies and local files are still to come; they are in [the plan](docs/plan.md) (in German).
+- **Your YouTube login, if you want it.** Pick a browser that is signed in, and the app gets what YouTube shows only to you: private lists like "Watch later", members' videos, and those with an age limit.
+
+Local files are still to come; they are in [the plan](docs/plan.md) (in German).
 
 ## Command line
 
@@ -31,6 +33,10 @@ omatranscribe get https://www.youtube.com/@CHANNEL --items 1-20 --json
 omatranscribe get https://www.youtube.com/playlist?list=ID --all --discard-audio
 omatranscribe get https://youtu.be/ONE https://youtu.be/TWO
 
+omatranscribe browsers                              # which are signed in to YouTube
+omatranscribe list "https://www.youtube.com/playlist?list=WL" --browser firefox
+omatranscribe get "https://www.youtube.com/playlist?list=WL" --items 1-10 --browser firefox
+
 omatranscribe speakers talk.md                      # who is in it
 omatranscribe speakers talk.md talk.srt --name "Speaker 1=Ada" --name "Speaker 3=Ada"
 
@@ -39,9 +45,18 @@ omatranscribe models                                # which are here, and how bi
 
 None of these need a display. `get` prints the path of each file it saved, or one JSON object with `--json`; progress and errors go to stderr. The exit code is 0 when all of it worked, 1 when something didn't, and 2 for a mistake in the command. `omatranscribe --help` lists every option.
 
-A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `failed`, or `unavailable` for live streams and members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked.
+A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked.
 
 An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`.
+
+## YouTube login
+
+The dropdown beside the link lists the browser profiles that are signed in to YouTube: Firefox, Zen, LibreWolf, Chromium, Chrome, Brave, Brave Origin, Edge and Vivaldi. If one is missing though you just signed in, quit that browser once, so that it writes its cookies down.
+
+- Browsers are looked at only when you open that list or use `--browser`. The app itself reads just the names of the cookies. What is in them goes from the browser to yt-dlp each time, isn't kept, and is sent to YouTube alone.
+- Choosing a browser asks YouTube whether the login still holds. When it doesn't, the app says so instead of quietly going on without it.
+- The choice isn't remembered. YouTube can suspend an account that downloads a lot, so a list starts a video every 10 seconds at most with one, from the first on.
+- Chromium and its relatives lock their cookies with a key from the keyring. yt-dlp needs `python-secretstorage` to get at it.
 
 ## Speech models
 
@@ -60,6 +75,7 @@ A transcript downloads those it needs from [Hugging Face](https://huggingface.co
 | Enter | Start, or load the list |
 | Esc | Stop |
 | Ctrl+1, Ctrl+2, Ctrl+3 | Transcript, audio, video on or off |
+| Ctrl+B | Use the YouTube login of a browser |
 | Ctrl+D | Change the folder |
 | Ctrl+M | Speech models |
 | Ctrl+F | Filter the list |
@@ -73,7 +89,7 @@ A transcript downloads those it needs from [Hugging Face](https://huggingface.co
 
 ## Build
 
-Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `ffmpeg`, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). The first build downloads transcribe.cpp 0.6.0 and checks its hash.
+Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `sqlite`, `ffmpeg`, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). For the login from Chromium and its relatives also `python-secretstorage`. The first build downloads transcribe.cpp 0.6.0 and checks its hash.
 
 ```bash
 bin/build                               # into build/

@@ -68,6 +68,7 @@ private:
         bool ticked = false;
         bool canTick() const { return state == Open || state == Failed; }
     };
+    static QString noteOn(ListedVideo::Obstacle obstacle);
     bool matches(const Entry &entry) const;
     void refresh();
 

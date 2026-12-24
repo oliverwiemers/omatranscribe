@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 24.12.2026. Status: Etappen 1 bis 4 sind fertig.
+Stand: 24.12.2026. Status: Etappen 1 bis 5 sind fertig.
 
 ## Ziel
 
@@ -71,7 +71,7 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 - Ein Fehler bei einem Video hält die übrigen nicht auf. Das Video bleibt angehakt, für einen zweiten Versuch.
 - Die Warteschlange hält an, wenn YouTube sperrt, das Netz fehlt, die Platte voll ist oder fünf Videos hintereinander scheitern.
 - Pausen: Die ersten 20 Videos laufen ohne, danach beginnt höchstens alle 15 s eines (240 pro Stunde, das Limit liegt bei etwa 300).
-- Laufende und angekündigte Livestreams sowie Videos nur für Mitglieder sind in der Liste gesperrt.
+- Laufende und angekündigte Livestreams sind in der Liste gesperrt. Videos nur für Mitglieder und private Videos lassen sich mit einer Anmeldung anhaken, sind es aber nicht von selbst: Eine Anmeldung ist noch keine Mitgliedschaft. Scheitern sie, zählen sie nicht zu den fünf Fehlern, nach denen die Warteschlange anhält.
 - Ein Link wie `watch?v=…&list=…` meint das Video. Ein Haken macht daraus die ganze Playlist.
 - In der Kommandozeile braucht eine Liste `--items 1-20` oder `--all`, damit niemand versehentlich Tausende Videos lädt. `omatranscribe list` zeigt sie vorher.
 
@@ -151,15 +151,19 @@ Die Antwort als eigener Absatz.
 
 ### Browser-Cookies
 
-- Erkennung: Die App prüft in den Cookie-Datenbanken nur, ob für youtube.com die Anmelde-Cookies existieren (`LOGIN_INFO` und eines der `SAPISID`-Cookies). Deren Werte liest sie dafür nicht.
-- Getestet: Die Erkennung findet auf diesem Rechner Brave (zwei Profile) und Firefox. Chromium und Zen haben keine Anmeldung und würden nicht angezeigt.
-- Firefox: Der Download mit Anmeldung funktioniert ohne Zusatzpaket.
-- Brave: Der Download mit Anmeldung funktioniert (Hauptprofil getestet), braucht aber `python-secretstorage` und die ausdrückliche Angabe `brave+gnomekeyring:<Profilpfad>`. Unter Hyprland erkennt yt-dlp den Schlüsselbund nicht von selbst.
-- Scheitert die Entschlüsselung, lädt yt-dlp ohne Fehlercode einfach ohne Anmeldung weiter. Die App muss die Ausgabe auswerten ("Found YouTube account cookies") und den Fall deutlich melden.
-- Zen ist in yt-dlp kein eigener Eintrag, sollte aber als Firefox-Profil per Pfad funktionieren.
-- Standard im Dropdown: "Ohne Anmeldung".
+- Das Dropdown neben dem Link zeigt die Browser-Profile mit YouTube-Anmeldung. Standard ist "Ohne Anmeldung". Die Wahl wird nicht gemerkt, damit das Konto nie unbeabsichtigt benutzt wird.
+- Gesucht wird erst, wenn das Dropdown aufgeht oder `--browser` benutzt wird. Die App prüft nur, ob die Anmelde-Cookies existieren und nicht abgelaufen sind (`LOGIN_INFO` und eines der `SAPISID`-Cookies). Deren Werte liest sie nicht.
+- Unterstützt: Firefox, Zen, LibreWolf, Chromium, Chrome, Brave, Brave Origin, Edge und Vivaldi. Mit echter Anmeldung getestet sind Firefox und Brave, die übrigen nur mit nachgestellten Profilen.
+- Beim Auswählen fragt die App YouTube einmal, ob die Anmeldung gilt (1 bis 2 s). Sie ruft dazu die Liste der positiv bewerteten Videos auf, ohne ein Video daraus anzufordern: Ohne gültige Anmeldung schlägt das fehl, der Exit-Code genügt also als Beweis.
+- yt-dlp lädt ohne Anmeldung weiter, wenn es die Cookies nicht lesen kann oder YouTube sie nicht mehr annimmt, und warnt höchstens. Die App bricht dann ab und nennt den Grund.
+- Scheitert etwas, das eine Anmeldung braucht, weist die App darauf hin. YouTube selbst behauptet bei privaten Listen, es gebe sie nicht.
+- Die Cookies gehen nur an YouTube, bei Links zu anderen Seiten bleiben sie außen vor.
+- Brave, Chromium und Verwandte verschlüsseln ihre Cookies mit einem Schlüssel aus dem Schlüsselbund. yt-dlp braucht dafür `python-secretstorage` und die ausdrückliche Angabe `brave+gnomekeyring:<Profilpfad>`, weil es den Schlüsselbund unter Hyprland nicht von selbst erkennt.
+- yt-dlp kopiert die Cookie-Datenbank kurz nach `/tmp`. Mit SIGTERM gestoppt ließ es die Kopie in 17 von 60 Versuchen liegen, mit SIGINT in keinem. Die App stoppt deshalb mit SIGINT.
+- Firefox schreibt neue Cookies verzögert in die Datenbank. Fehlt eine frische Anmeldung im Dropdown, hilft es, den Browser einmal zu beenden.
+- Container in Firefox und Zen: Ist man außerhalb von Containern angemeldet, gilt diese Anmeldung. Gibt es Anmeldungen nur in mehreren Containern, vermischt yt-dlp sie.
 
-Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und etwa 2000 mit Konto. Das Wiki warnt aber auch, dass das Konto vorübergehend oder dauerhaft gesperrt werden kann, und empfiehlt Pausen von 5 bis 10 Sekunden oder ein Zweitkonto. Die App sollte Pausen fest einbauen und den Hinweis beim Einschalten zeigen.
+Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und etwa 2000 mit Konto. Das Wiki warnt aber auch, dass das Konto vorübergehend oder dauerhaft gesperrt werden kann, und empfiehlt Pausen von 5 bis 10 Sekunden oder ein Zweitkonto. Mit Anmeldung beginnt deshalb vom ersten Video an höchstens alle 10 s eines, und der Hinweis steht nach dem Auswählen im Fenster.
 
 ## Risiken
 
@@ -179,7 +183,7 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 2. **Kern:** erledigt am 22.12.2026. Einzelnes Video, drei Schalter, Whisper turbo mit einmaligem Modell-Download, Markdown-Export, Kommandozeile. Das Testvideo (21:42) braucht vom Link bis zum Transkript 28 Sekunden.
 3. **Ausbau:** erledigt am 22.12.2026. Parakeet Ultra, Sprechererkennung mit Umbenennen und Zusammenführen, TXT und SRT, Zeitstempel-Schalter, Modellverwaltung, Auflösung und "Läuft auf jedem Gerät". Das Testvideo (21:42) braucht mit Sprechern 31 s (Whisper) oder 22 s (Parakeet) ab Link.
 4. **Mengen:** erledigt am 24.12.2026. Playlists und Kanäle mit Auswahl, Warteschlange, Fortsetzen, Pausen und Übersicht. Fünf Folgen einer echten Playlist (zusammen 62 Minuten) brauchen vom Link bis zu Transkripten mit Sprechern 86 s.
-5. **Cookies:** Browser-Erkennung, Dropdown, Prüfung der Anmeldung, Pausen. `python-secretstorage` wird Paketabhängigkeit.
+5. **Cookies:** erledigt am 24.12.2026. Dropdown mit den angemeldeten Browsern, Prüfung der Anmeldung, eigene Pausen, `--browser` und `omatranscribe browsers`. "Später ansehen", die Abos und ein altersbeschränktes Video funktionieren damit. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** Theme, Sprachen, Tests, Paket.
 7. **Lokale Dateien:** eigene Audio- und Videodateien transkribieren, per Dateiauswahl, Hineinziehen und Kommandozeile. Setzt nur Etappe 3 voraus und kann vorgezogen werden.
 

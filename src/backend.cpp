@@ -24,7 +24,8 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
                      ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omatranscribe/settings.ini"
                      : settingsFile,
                  QSettings::IniFormat),
-      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp) {
+      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp),
+      m_loginCheck(tools.ytDlp) {
     // How someone likes their files is remembered. What to make of a link isn't:
     // every start offers a transcript.
     m_options.outputDirectory = m_settings.value("outputDirectory", JobOptions::defaultOutputDirectory()).toString();
@@ -59,6 +60,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
         ended();
     });
 
+    connect(&m_loginCheck, &LoginCheck::changed, this, &Backend::loginChecked);
     connect(&m_reader, &CollectionReader::grew, this, [this] {
         const bool first = m_list.total() == 0;
         m_list.grow(m_reader.collection());
@@ -131,6 +133,45 @@ void Backend::setTimestamps(bool on) { choose(m_options.timestamps, on, "timesta
 void Backend::setMaxResolution(int resolution) { choose(m_options.maxResolution, resolution, "maxResolution"); }
 void Backend::setCompatible(bool on) { choose(m_options.compatible, on, "compatible"); }
 
+void Backend::setLogin(const QString &key) {
+    m_options.login = loginNamed(m_logins, key);
+    // Also when it is the same one: choosing it again is how to try again.
+    m_loginCheck.start(m_options.login);
+    emit optionsChanged();
+}
+
+QVariantList Backend::logins() const {
+    QVariantList list;
+    for (const Login &login : m_logins)
+        list << QVariantMap{{"key", login.key}, {"label", login.label()}};
+    return list;
+}
+
+QString Backend::loginState() const {
+    if (m_loginsSought && m_logins.isEmpty())
+        return "Nowhere";
+    return QString::fromLatin1(QMetaEnum::fromType<LoginCheck::State>().valueToKey(m_loginCheck.state()));
+}
+
+void Backend::findLogins() {
+    if (running())
+        return;
+    m_logins = ::findLogins();
+    m_loginsSought = true;
+    // The same profile may go by another key now, or be signed out.
+    if (m_options.login) {
+        const QString cookies = m_options.login.cookies;
+        const auto same = std::find_if(m_logins.begin(), m_logins.end(), [&](const Login &login) { return login.cookies == cookies; });
+        if (same == m_logins.end())
+            setLogin({});
+        else
+            m_options.login = *same;
+        emit optionsChanged();
+    }
+    emit loginsChanged();
+    emit loginChecked();
+}
+
 void Backend::setFormat(TranscriptFormat format, bool on) {
     m_options.formats.setFlag(format, on);
     m_settings.setValue("formats", m_options.formats.toInt());
@@ -141,7 +182,7 @@ QString Backend::stage() const {
     if (listed()) {
         if (m_reader.running())
             return "Listing";
-        if (!m_reader.failure().isEmpty())
+        if (listFailed())
             return m_reader.stopped() ? "Cancelled" : "Failed";
         switch (m_queue.state()) {
         case Queue::Idle:
@@ -173,9 +214,12 @@ QString Backend::title() const {
 }
 
 QString Backend::failure() const {
-    if (!listed())
-        return m_job.failure();
-    return m_reader.failure().isEmpty() ? m_queue.failure() : m_reader.failure();
+    const bool ofList = listed() && listFailed();
+    const QString reason = ofList ? m_reader.failure() : listed() ? m_queue.failure() : m_job.failure();
+    if (reason.isEmpty() || !(ofList ? m_reader.wantsLogin() : m_job.wantsLogin()))
+        return reason;
+    return reason + (reason.endsWith('.') ? " " : ". ")
+        + tr("It may work with a login: choose a browser that is signed in to YouTube.");
 }
 
 QVariantMap Backend::listProgress() const {
@@ -249,6 +293,14 @@ bool Backend::isListed(const QString &link, bool playlist) const {
 void Backend::start(const QString &link, bool playlist) {
     if (running())
         return;
+    // Someone who signed out since would be taken for anyone, without a word.
+    if (const Login login = m_options.login; login) {
+        findLogins();
+        if (!m_options.login) {
+            emit problem(tr("The login from %1 couldn't be read.").arg(login.browser));
+            return;
+        }
+    }
     m_names = {};
     m_voices.clear();
     emit voicesChanged();
@@ -283,7 +335,7 @@ void Backend::reload() {
 
 void Backend::readList(const QString &url) {
     m_listUrl = url;
-    m_reader.start(m_listUrl);
+    m_reader.start(m_listUrl, m_options.login);
     emit listChanged();
     emit jobChanged();
 }

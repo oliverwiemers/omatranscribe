@@ -43,12 +43,16 @@ public:
     QString failure() const { return m_failure; }
 
     // YouTube turns away who asks too fast: it allows about 300 videos an hour
-    // to someone not signed in. A few in a row don't matter.
+    // to someone not signed in. A few in a row don't matter. An account may ask
+    // for more, but it can also be suspended, so with one it never hurries.
     struct Pace {
-        int free = 20;
-        int spacingMs = 15000; // between the starts of two after that
+        int free;
+        int spacingMs; // between the starts of two after that
     };
-    void setPace(const Pace &pace) { m_pace = pace; }
+    void setPace(const Pace &anyone, const Pace &account) {
+        m_anyonesPace = anyone;
+        m_accountsPace = account;
+    }
 
 signals:
     void changed();
@@ -73,7 +77,7 @@ private:
     QString m_folder, m_indexPath, m_failure;
     State m_state = Idle;
     int m_position = 0, m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
-    Pace m_pace;
+    Pace m_anyonesPace{20, 15000}, m_accountsPace{0, 10000};
     QElapsedTimer m_sinceStart;
     QTimer m_timer;
 };

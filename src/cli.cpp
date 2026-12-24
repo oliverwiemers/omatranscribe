@@ -33,6 +33,7 @@ Usage:
   omatranscribe get URL... [options]
                                     Do it here, without a window
   omatranscribe list URL            Show the videos of a playlist or channel
+  omatranscribe browsers            Show the browsers that are signed in to YouTube
   omatranscribe speakers FILE...    List or name the speakers in transcripts
   omatranscribe models              List, download or remove the speech models
 
@@ -43,6 +44,7 @@ Options for get:
   --discard-audio       Delete the audio once the transcript is written
   --output-dir DIR      Where to save (default: Downloads/Omatranscribe)
   --json                Print the result as one JSON object
+  --browser NAME        Use the YouTube login of this browser; see below
 
   --format LIST         md, txt and srt, or several like "md,srt" (default: md)
   --no-timestamps       Leave the times out of md and txt
@@ -70,6 +72,16 @@ stop the others. After the first 20 it starts one every 15 seconds at most, or
 YouTube would block it. A link to a channel's /videos, /streams or /shorts
 means only those. A link to a video inside a playlist means that video, or with
 --items or --all the playlist.
+
+With a YouTube login:
+  omatranscribe browsers
+  omatranscribe get URL --browser firefox
+  omatranscribe list URL --browser "brave:Default"
+For what YouTube shows only to you, to members, or to those old enough, like
+https://www.youtube.com/playlist?list=WL, which is "Watch later". browsers
+shows the names to use. The login is read from the browser each time and not
+kept, and other sites never get it. YouTube can suspend an account that
+downloads a lot, so with one a list starts a video every 10 seconds at most.
 
 Naming speakers, in every file given:
   omatranscribe speakers talk.md
@@ -235,14 +247,33 @@ QString obstacleText(ListedVideo::Obstacle obstacle) {
         return "Still live";
     case ListedVideo::Upcoming:
         return "Not out yet";
-    case ListedVideo::Private:
+    case ListedVideo::Gone:
         return "Private or deleted";
+    case ListedVideo::Private:
+        return "Private";
     case ListedVideo::Members:
         return "Members only";
     case ListedVideo::None:
         break;
     }
     return {};
+}
+
+const char *const kLoginHint = " It may work with a login: add --browser NAME. omatranscribe browsers shows the names.";
+
+// The login that --browser asks for, or what is wrong with that.
+QString readLogin(const QCommandLineParser &parser, Login *login) {
+    if (!parser.isSet("browser"))
+        return {};
+    const QList<Login> logins = findLogins();
+    *login = loginNamed(logins, parser.value("browser"));
+    if (*login)
+        return {};
+    QStringList names;
+    for (const Login &each : logins)
+        names << '"' + each.key + '"';
+    return names.isEmpty() ? QString("no browser here is signed in to YouTube")
+                           : "--browser takes one that is signed in to YouTube: " + names.join(", ");
 }
 
 int runJob(const JobOptions &options, bool json);
@@ -257,6 +288,7 @@ int get(const QStringList &arguments) {
                        {"json", ""},
                        {"items", "", "list"},
                        {"all", ""},
+                       {"browser", "", "name"},
                        {"output-dir", "", "dir"},
                        {"format", "", "list", "md"},
                        {"no-timestamps", ""},
@@ -307,6 +339,8 @@ int get(const QStringList &arguments) {
         return mistake("--max-resolution takes a number like 1080, or best");
     if (!options.wantsAnything())
         return mistake("--no-transcript needs --audio or --video");
+    if (const QString problem = readLogin(parser, &options.login); !problem.isEmpty())
+        return mistake(problem);
     if (many || links.size() > 1)
         return runQueue(options, links, items, parser.isSet("json"));
     return runJob(options, parser.isSet("json"));
@@ -326,7 +360,10 @@ int runJob(const JobOptions &options, bool json) {
             print(stderr, "Note: " + warning + '\n');
         if (job.stage() == Job::Failed)
             print(stderr, "Failed: " + job.failure()
-                              + (job.isCollection() ? " Add --items 1-10, or --all for everything. omatranscribe list shows it.\n" : "\n"));
+                              + (job.isCollection() ? " Add --items 1-10, or --all for everything. omatranscribe list shows it."
+                                 : job.wantsLogin() ? kLoginHint
+                                                    : "")
+                              + '\n');
         else if (job.stage() == Job::Cancelled)
             print(stderr, "Stopped\n");
         if (json)
@@ -351,6 +388,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     ProgressLine line;
     QJsonArray results;
     Collection collection;
+    bool wantedLogin = false; // one of the videos
     onInterrupt(&job, [&] {
         if (reader.running())
             reader.stop();
@@ -379,6 +417,8 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
                           .arg(queue.saved()).arg(queue.skipped()).arg(queue.failed()));
         if (!failure.isEmpty())
             line.note(failure == "Stopped" ? failure : "Failed: " + failure);
+        if (wantedLogin || reader.wantsLogin())
+            line.note(QString(kLoginHint).trimmed());
         QCoreApplication::exit(failure.isEmpty() && queue.failed() == 0 ? 0 : 1);
     };
     // What the list knows, for videos that never got looked up.
@@ -394,7 +434,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             const ListedVideo &video = collection.videos[place];
             if (links.size() == 1 && !items.contains(place + 1))
                 continue;
-            if (video.obstacle == ListedVideo::None) {
+            if (video.canGet(bool(options.login))) {
                 places << place;
                 continue;
             }
@@ -446,6 +486,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         const QString title = result.value("title").toString(result.value("url").toString());
         for (const QString &warning : job.warnings())
             line.note("Note: " + title + ": " + warning);
+        wantedLogin = wantedLogin || job.wantsLogin();
         if (!ok)
             line.note("Failed: " + title + ": " + job.failure());
         else if (!json)
@@ -460,7 +501,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     QMetaObject::invokeMethod(&job, [&] {
         if (links.size() == 1) {
             const QString url = normalizedUrl(links.constFirst());
-            return url.isEmpty() ? finish("That isn't a link.") : reader.start(url, items.most());
+            return url.isEmpty() ? finish("That isn't a link.") : reader.start(url, options.login, items.most());
         }
         QSet<QString> known;
         collection.sections << QString();
@@ -479,7 +520,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
 
 int list(const QStringList &arguments) {
     QCommandLineParser parser;
-    parser.addOptions({{"items", "", "list", "1-"}, {"json", ""}});
+    parser.addOptions({{"items", "", "list", "1-"}, {"browser", "", "name"}, {"json", ""}});
     if (!parser.parse(QStringList{"list"} + arguments))
         return mistake(parser.errorText());
     const QString url = normalizedUrl(parser.positionalArguments().value(0));
@@ -488,6 +529,9 @@ int list(const QStringList &arguments) {
     Items items;
     if (!items.read(parser.value("items")))
         return mistake("--items takes numbers like 1-10,15");
+    Login login;
+    if (const QString problem = readLogin(parser, &login); !problem.isEmpty())
+        return mistake(problem);
 
     CollectionReader reader("yt-dlp");
     onInterrupt(&reader, [&] { reader.stop(); });
@@ -502,6 +546,7 @@ int list(const QStringList &arguments) {
             const int number = shown + 1;
             if (!items.contains(number))
                 continue;
+            // A members' video stays marked: a login doesn't make one a member.
             const QString obstacle = obstacleText(video.obstacle);
             if (json)
                 videos << QJsonObject{{"number", number},
@@ -510,7 +555,8 @@ int list(const QStringList &arguments) {
                                       {"url", video.url},
                                       {"duration_seconds", video.durationMs > 0 ? QJsonValue(double(video.durationMs) / 1000) : QJsonValue()},
                                       {"section", orNull(collection.sections.value(video.section))},
-                                      {"unavailable", orNull(obstacle)}};
+                                      {"unavailable", video.canGet(bool(login)) ? QJsonValue() : orNull(obstacle)},
+                                      {"members_only", video.obstacle == ListedVideo::Members}};
             else
                 print(stdout, QStringList{QString::number(number), video.durationMs > 0 ? timestamp(video.durationMs) : "-",
                                           video.url, video.title + (obstacle.isEmpty() ? "" : " (" + obstacle.toLower() + ')')}
@@ -529,11 +575,32 @@ int list(const QStringList &arguments) {
                                                                       {"url", orNull(collection.url)},
                                                                       {"videos", videos}}).toJson()));
         if (!failure.isEmpty())
-            print(stderr, (reader.stopped() ? "" : "Failed: ") + failure + '\n');
+            print(stderr, (reader.stopped() ? "" : "Failed: ") + failure + (reader.wantsLogin() ? kLoginHint : "") + '\n');
         QCoreApplication::exit(failure.isEmpty() ? 0 : 1);
     });
-    QMetaObject::invokeMethod(&reader, [&] { reader.start(url, items.most()); }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(&reader, [&] { reader.start(url, login, items.most()); }, Qt::QueuedConnection);
     return QCoreApplication::exec();
+}
+
+int browsers(const QStringList &arguments) {
+    QCommandLineParser parser;
+    parser.addOption({"json", ""});
+    if (!parser.parse(QStringList{"browsers"} + arguments))
+        return mistake(parser.errorText());
+    if (!parser.positionalArguments().isEmpty())
+        return mistake("browsers takes nothing");
+    const QList<Login> logins = findLogins();
+    QJsonArray list;
+    for (const Login &login : logins) {
+        list << QJsonObject{{"name", login.key}, {"browser", login.browser}, {"profile", login.profile}};
+        if (!parser.isSet("json"))
+            print(stdout, login.key + '\t' + login.browser + '\t' + login.profile + '\n');
+    }
+    if (parser.isSet("json"))
+        print(stdout, QString::fromUtf8(QJsonDocument(list).toJson()));
+    else if (logins.isEmpty())
+        print(stderr, "No browser here is signed in to YouTube\n");
+    return 0;
 }
 
 int speakers(const QStringList &arguments) {
@@ -638,7 +705,7 @@ int models(const QStringList &arguments) {
 } // namespace
 
 bool isCommandLine(const QStringList &arguments) {
-    static const QStringList commands{"get", "list", "speakers", "models", "help", "--help", "-h", "--version", "-v"};
+    static const QStringList commands{"get", "list", "browsers", "speakers", "models", "help", "--help", "-h", "--version", "-v"};
     // An unknown word is a mistake to report, not a window to open.
     return !arguments.isEmpty()
         && (commands.contains(arguments[0]) || (arguments[0] != "open" && normalizedUrl(arguments[0]).isEmpty()));
@@ -648,7 +715,7 @@ int runCommandLine(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("omatranscribe");
     const QStringList arguments = app.arguments().mid(1);
-    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"speakers", speakers}, {"models", models}};
+    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"browsers", browsers}, {"speakers", speakers}, {"models", models}};
     if (const auto command = commands.value(arguments[0])) {
         if (arguments.contains("--help") || arguments.contains("-h")) {
             print(stdout, kHelp);

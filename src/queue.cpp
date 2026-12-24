@@ -52,6 +52,7 @@ void Queue::reset() {
 }
 
 void Queue::next() {
+    const Pace &pace = m_options.login ? m_accountsPace : m_anyonesPace;
     for (; m_position < m_places.size(); ++m_position) {
         const ListedVideo &video = m_collection.videos[place()];
         JobOptions options = m_there->missing(m_options, video);
@@ -60,10 +61,10 @@ void Queue::next() {
             emit skippedOne(place(), m_there->transcripts(video), m_there->media(video));
             continue;
         }
-        if (m_lookedUp >= m_pace.free && m_sinceStart.isValid() && m_sinceStart.elapsed() < m_pace.spacingMs) {
+        if (m_lookedUp >= pace.free && m_sinceStart.isValid() && m_sinceStart.elapsed() < pace.spacingMs) {
             m_state = Pausing;
             emit changed();
-            m_timer.start(int(m_pace.spacingMs - m_sinceStart.elapsed()));
+            m_timer.start(int(pace.spacingMs - m_sinceStart.elapsed()));
             return;
         }
         ++m_lookedUp;
@@ -83,7 +84,9 @@ void Queue::jobEnded() {
         return end(Cancelled);
     const bool ok = m_job->stage() == Job::Done;
     ++(ok ? m_saved : m_failed);
-    m_failedInARow = ok ? 0 : m_failedInARow + 1;
+    // Members' videos fail together for who isn't one, and say nothing about
+    // the others.
+    m_failedInARow = ok ? 0 : m_failedInARow + (m_collection.videos[place()].obstacle == ListedVideo::None);
     emit finishedOne(place());
     if (!ok && m_job->isStuck()) {
         m_failure = m_job->failure();

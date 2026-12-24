@@ -78,6 +78,7 @@ void Job::start(const JobOptions &options) {
     m_reusedMedia = false;
     m_isCollection = false;
     m_isStuck = false;
+    m_wantsLogin = false;
     m_cancel = false;
     m_work.reset();
     setStage(LookingUp);
@@ -133,11 +134,14 @@ void Job::run(const QString &program, const QStringList &arguments, Command::Fin
 void Job::lookUp() {
     // A channel lists thousands of videos; one tells that it is a channel. With
     // the streams it is to pick, it also tells the resolution they come in.
-    const QStringList arguments = ytDlpBasics() + streamArguments(m_options)
+    const QStringList arguments = ytDlpBasics() + loginArguments(m_options.login, m_options.url) + streamArguments(m_options)
         + QStringList{"-J", "--flat-playlist", "--playlist-items", "1", "--", m_options.url};
     run(m_tools.ytDlp, arguments, [this](bool ok, const QByteArray &output, const QString &errors) {
+        // Without its login it would have looked the video up as anyone's.
+        if (lostLogin(errors))
+            return;
         if (!ok)
-            return fail(ytDlpError(errors), ytDlpIsStuck(errors));
+            return failedToLoad(errors);
         const Probe probe = readProbe(output);
         switch (probe.problem) {
         case Probe::Unreadable:
@@ -214,7 +218,7 @@ void Job::useOrDownload(const QString &name) {
 
 QStringList Job::downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
                                    const QString &infoFile) {
-    QStringList arguments = ytDlpBasics() + streamArguments(options);
+    QStringList arguments = ytDlpBasics() + loginArguments(options.login, options.url) + streamArguments(options);
     arguments << "--no-simulate" << "--quiet" << "--progress" << "--newline" << "--no-mtime" << "--embed-metadata"
               << "--progress-template"
               << "download:PROGRESS %(info.format_id)s %(progress.downloaded_bytes)s %(progress.total_bytes)s "
@@ -248,7 +252,7 @@ void Job::download(const QString &name) {
         m_tools.ytDlp, downloadArguments(m_options, name, m_work->path(), m_work->filePath("info.json")),
         [this](bool ok, const QByteArray &, const QString &errors) {
             if (!ok || m_mediaPath.isEmpty())
-                return fail(ytDlpError(errors), ytDlpIsStuck(errors));
+                return lostLogin(errors) ? void() : failedToLoad(errors);
             fetchModel();
         },
         [this, streams](const QByteArray &line) {
@@ -427,6 +431,19 @@ void Job::fail(const QString &reason, bool stuck) {
     m_failure = reason;
     m_isStuck = stuck;
     end(Failed);
+}
+
+bool Job::lostLogin(const QString &errors) {
+    const QString problem = loginProblem(m_options.login, errors);
+    if (problem.isEmpty())
+        return false;
+    fail(problem, true);
+    return true;
+}
+
+void Job::failedToLoad(const QString &errors) {
+    m_wantsLogin = !m_options.login && ::wantsLogin(m_options.url, errors);
+    fail(ytDlpError(errors), ytDlpIsStuck(errors));
 }
 
 void Job::end(Stage stage) {

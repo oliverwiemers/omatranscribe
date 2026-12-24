@@ -32,6 +32,13 @@ class Backend : public QObject {
     Q_PROPERTY(bool timestamps READ timestamps WRITE setTimestamps NOTIFY optionsChanged)
     Q_PROPERTY(int maxResolution READ maxResolution WRITE setMaxResolution NOTIFY optionsChanged)
     Q_PROPERTY(bool compatible READ compatible WRITE setCompatible NOTIFY optionsChanged)
+    // The key of the browser profile whose YouTube login is used; empty for none.
+    Q_PROPERTY(QString login READ login WRITE setLogin NOTIFY optionsChanged)
+    // Those to choose from, as { key, label }; none before findLogins().
+    Q_PROPERTY(QVariantList logins READ logins NOTIFY loginsChanged)
+    // Nowhere when no browser is signed in, or as in LoginCheck::State.
+    Q_PROPERTY(QString loginState READ loginState NOTIFY loginChecked)
+    Q_PROPERTY(QString loginProblem READ loginProblem NOTIFY loginChecked)
     Q_PROPERTY(bool canStart READ canStart NOTIFY optionsChanged)
     Q_PROPERTY(QString outputDirectory READ outputDirectory NOTIFY optionsChanged)
     Q_PROPERTY(bool running READ running NOTIFY jobChanged)
@@ -79,6 +86,10 @@ public:
     bool timestamps() const { return m_options.timestamps; }
     int maxResolution() const { return m_options.maxResolution; }
     bool compatible() const { return m_options.compatible; }
+    QString login() const { return m_options.login.key; }
+    QVariantList logins() const;
+    QString loginState() const;
+    QString loginProblem() const { return m_loginCheck.problem(); }
     bool canStart() const { return m_options.wantsAnything(); }
     QString outputDirectory() const { return m_options.outputDirectory; }
     void setTranscript(bool on);
@@ -93,6 +104,8 @@ public:
     void setTimestamps(bool on);
     void setMaxResolution(int resolution);
     void setCompatible(bool on);
+    // Not remembered: an account shouldn't be put to use unasked.
+    void setLogin(const QString &key);
 
     bool running() const { return m_job.running() || m_queue.running() || m_reader.running(); }
     QString stage() const;
@@ -113,6 +126,9 @@ public:
     double modelProgress() const;
     int missingMegabytes() const;
 
+    // Looks for browsers that are signed in to YouTube. Only when asked: they
+    // are nobody's business otherwise.
+    Q_INVOKABLE void findLogins();
     // Starts what is ticked if the link's list is already here, or else looks
     // the link up. playlist is for one that isInPlaylist(): all of it is meant.
     Q_INVOKABLE void start(const QString &link, bool playlist = false);
@@ -142,12 +158,17 @@ signals:
     void voicesChanged();
     void modelsChanged();
     void modelProgressChanged();
+    void loginsChanged();
+    void loginChecked();
     void copied();
     void named();
     void problem(const QString &message);
 
 private:
     bool listed() const { return !m_listUrl.isEmpty(); }
+    // Reading the list is the last thing that happened, and it went wrong. There
+    // may be videos to start all the same.
+    bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url);
     void compareList();
     // Everything asked for has come to an end, one way or the other.
@@ -164,6 +185,9 @@ private:
     Job m_job;
     Queue m_queue;
     CollectionReader m_reader;
+    LoginCheck m_loginCheck;
+    QList<Login> m_logins;
+    bool m_loginsSought = false;
     VideoList m_list;
     QString m_listUrl, m_listFolder;
     // The list is for a link that led to a single video too.
