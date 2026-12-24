@@ -25,6 +25,9 @@ class Backend : public QObject {
     Q_PROPERTY(bool video READ video WRITE setVideo NOTIFY optionsChanged)
     Q_PROPERTY(bool keepAudio READ keepAudio WRITE setKeepAudio NOTIFY optionsChanged)
     Q_PROPERTY(QString model READ model WRITE setModel NOTIFY optionsChanged)
+    // The code of the language spoken; empty to go by the video. Not remembered,
+    // because the next video may be in another.
+    Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY optionsChanged)
     Q_PROPERTY(bool speakers READ speakers WRITE setSpeakers NOTIFY optionsChanged)
     Q_PROPERTY(bool markdown READ markdown WRITE setMarkdown NOTIFY optionsChanged)
     Q_PROPERTY(bool text READ text WRITE setText NOTIFY optionsChanged)
@@ -57,11 +60,17 @@ class Backend : public QObject {
     Q_PROPERTY(QString listTitle READ listTitle NOTIFY listChanged)
     // Where its videos go, inside the output directory.
     Q_PROPERTY(QString listFolder READ listFolder NOTIFY listChanged)
-    // How the list is getting on, as { position, count, saved, skipped, failed, index };
-    // the count is 0 before it was started.
+    // How the list is getting on, as { position, count, saved, skipped, failed, left, index };
+    // the count is 0 before it was started, and left, in milliseconds, is -1 while unknown.
     Q_PROPERTY(QVariantMap listProgress READ listProgress NOTIFY jobChanged)
-    // The voices in the transcript, as { name, share, sample }.
+    // The voices in the transcript, as { name, share, sample }; for one of a list
+    // after showVoices().
     Q_PROPERTY(QVariantList voices READ voices NOTIFY voicesChanged)
+    // The video of the list they are from.
+    Q_PROPERTY(QString voicesTitle READ voicesTitle NOTIFY voicesChanged)
+    // Who talks most in that one, if they were named and may be in others too.
+    Q_PROPERTY(QString mainName READ mainName NOTIFY voicesChanged)
+    Q_PROPERTY(bool namingAll READ namingAll NOTIFY voicesChanged)
     // The speech models, as { key, megabytes, present, downloading }.
     Q_PROPERTY(QVariantList models READ models NOTIFY modelsChanged)
     Q_PROPERTY(double modelProgress READ modelProgress NOTIFY modelProgressChanged)
@@ -79,6 +88,7 @@ public:
     bool video() const { return m_options.video; }
     bool keepAudio() const { return m_options.keepAudio; }
     QString model() const { return m_options.model; }
+    QString language() const { return m_options.language; }
     bool speakers() const { return m_options.speakers; }
     bool markdown() const { return m_options.formats.testFlag(TranscriptFormat::Markdown); }
     bool text() const { return m_options.formats.testFlag(TranscriptFormat::Text); }
@@ -97,6 +107,7 @@ public:
     void setVideo(bool on);
     void setKeepAudio(bool on);
     void setModel(const QString &key);
+    void setLanguage(const QString &code);
     void setSpeakers(bool on);
     void setMarkdown(bool on) { setFormat(TranscriptFormat::Markdown, on); }
     void setText(bool on) { setFormat(TranscriptFormat::Text, on); }
@@ -122,6 +133,9 @@ public:
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;
     QVariantList voices() const;
+    QString voicesTitle() const { return m_list.titleAt(m_voicesPlace); }
+    QString mainName() const;
+    bool namingAll() const { return !m_nameForAll.isEmpty(); }
     QVariantList models() const;
     double modelProgress() const;
     int missingMegabytes() const;
@@ -140,8 +154,14 @@ public:
     // The transcript, or else the media, of a video in the list.
     Q_INVOKABLE void openVideo(int row);
     Q_INVOKABLE void chooseFolder();
+    // The languages a model knows, as { code, name }, the user's own first.
+    Q_INVOKABLE static QVariantList languages(const QString &model, const QString &own);
+    // Makes the voices those of a video in the list.
+    Q_INVOKABLE void showVoices(int row);
     // Names a voice in the files; two with one name become one.
     Q_INVOKABLE void nameVoice(int index, const QString &name);
+    // Gives the mainName to the main voice of the list's other transcripts.
+    Q_INVOKABLE void nameInAll();
     Q_INVOKABLE void downloadModel(const QString &key);
     Q_INVOKABLE void cancelModelDownload();
     Q_INVOKABLE void removeModel(const QString &key);
@@ -162,6 +182,7 @@ signals:
     void loginChecked();
     void copied();
     void named();
+    void namedInAll(int count);
     void problem(const QString &message);
 
 private:
@@ -170,6 +191,8 @@ private:
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url);
+    void clearVoices();
+    void nameNext();
     void compareList();
     // Everything asked for has come to an end, one way or the other.
     void ended();
@@ -193,7 +216,12 @@ private:
     // The list is for a link that led to a single video too.
     bool m_listOnRequest = false;
     SpeakerNames m_names;
-    QList<SpeakerSummary> m_voices;
+    QList<Voice> m_voices;
+    int m_voicesPlace = -1; // in the list
+    // What nameInAll() still has to do.
+    QString m_nameForAll;
+    QList<QStringList> m_toName;
+    int m_namedCount = 0;
     // Keeps the app alive while a job runs on after its window closed.
     std::unique_ptr<QEventLoopLocker> m_keepRunning;
 };

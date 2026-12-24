@@ -29,9 +29,33 @@ void Queue::start(const JobOptions &options, const Collection &collection, const
     m_indexPath.clear();
     m_failure.clear();
     m_position = m_lookedUp = m_saved = m_skipped = m_failed = m_failedInARow = 0;
+    m_weights.clear();
+    m_leftWeight = m_doneWeight = m_doneMs = 0;
+    m_leftVideos = 0;
+    for (const int each : places) {
+        // A video takes time to be looked up and fetched, and then by its
+        // length: the first is about as much as eight minutes of talk.
+        const ListedVideo &video = collection.videos[each];
+        const double weight = m_there->missing(m_options, video).wantsAnything() ? 8 * 60000 + double(video.durationMs) : 0;
+        m_weights << weight;
+        m_leftWeight += weight;
+        m_leftVideos += weight > 0;
+    }
+    m_sinceEnd.start();
     m_state = Working;
     emit changed();
     m_timer.start(0);
+}
+
+qint64 Queue::leftMs() const {
+    if (m_doneWeight <= 0 || !running())
+        return -1;
+    const double work = m_leftWeight * m_doneMs / m_doneWeight - double(m_sinceEnd.elapsed());
+    // Short ones have to wait for each other.
+    const Pace &pace = m_options.login ? m_accountsPace : m_anyonesPace;
+    const int toWait = m_leftVideos - m_job->running() - std::max(0, pace.free - m_lookedUp);
+    const double waiting = double(toWait) * pace.spacingMs - double(m_sinceStart.elapsed());
+    return qint64(std::max({0.0, work, waiting}));
 }
 
 void Queue::cancel() {
@@ -46,6 +70,7 @@ void Queue::reset() {
         return;
     m_state = Idle;
     m_places.clear();
+    m_weights.clear();
     m_indexPath.clear();
     m_failure.clear();
     m_position = m_saved = m_skipped = m_failed = 0;
@@ -84,6 +109,14 @@ void Queue::jobEnded() {
         return end(Cancelled);
     const bool ok = m_job->stage() == Job::Done;
     ++(ok ? m_saved : m_failed);
+    m_leftWeight -= m_weights[m_position];
+    --m_leftVideos;
+    // One that fails does so soon, which says nothing about the others.
+    if (ok) {
+        m_doneWeight += m_weights[m_position];
+        m_doneMs += double(m_sinceEnd.elapsed());
+    }
+    m_sinceEnd.start();
     // Members' videos fail together for who isn't one, and say nothing about
     // the others.
     m_failedInARow = ok ? 0 : m_failedInARow + (m_collection.videos[place()].obstacle == ListedVideo::None);

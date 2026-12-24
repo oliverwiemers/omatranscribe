@@ -86,7 +86,11 @@ downloads a lot, so with one a list starts a video every 10 seconds at most.
 Naming speakers, in every file given:
   omatranscribe speakers talk.md
   omatranscribe speakers talk.md talk.srt --name "Speaker 1=Ada" --name "Speaker 3=Ada"
+  omatranscribe speakers *.md *.srt --main Ada
 Two who get one name become one. Nothing is changed if a name isn't found.
+--main names whoever says at least twice as much as any other speaker of a
+transcript, unless they have a name already, and prints the files it changed.
+It goes by the Markdown file and takes along those beside it with the same name.
 
 Speech models:
   omatranscribe models download NAME...
@@ -603,9 +607,33 @@ int browsers(const QStringList &arguments) {
     return 0;
 }
 
+// The files of one transcript differ only in their endings.
+int nameMain(const QStringList &files, const QString &name) {
+    QMap<QString, QStringList> transcripts;
+    for (const TranscriptFormat wanted : kTranscriptFormats) {
+        for (const QString &path : files) {
+            TranscriptFormat format;
+            if (!formatOf(path, &format))
+                return mistake("not a transcript: " + path);
+            if (format == wanted)
+                transcripts[path.section('.', 0, -2)] << path;
+        }
+    }
+    for (const QStringList &paths : std::as_const(transcripts)) {
+        bool named = false;
+        if (const QString problem = nameMainVoice(paths, name, &named); !problem.isEmpty()) {
+            print(stderr, "Failed: " + paths.first() + ": " + problem + '\n');
+            return 1;
+        }
+        if (named)
+            print(stdout, paths.join('\n') + '\n');
+    }
+    return 0;
+}
+
 int speakers(const QStringList &arguments) {
     QCommandLineParser parser;
-    parser.addOption({"name", "", "old=new"});
+    parser.addOptions({{"name", "", "old=new"}, {"main", "", "name"}});
     if (!parser.parse(QStringList{"speakers"} + arguments))
         return mistake(parser.errorText());
     const QStringList files = parser.positionalArguments();
@@ -617,6 +645,11 @@ int speakers(const QStringList &arguments) {
         if (from.isEmpty() || to.isEmpty())
             return mistake("--name takes OLD=NEW");
         names.insert(from, to);
+    }
+    if (parser.isSet("main")) {
+        if (!names.isEmpty() || cleanName(parser.value("main")).isEmpty())
+            return mistake("--main takes a name, and goes without --name");
+        return nameMain(files, parser.value("main"));
     }
 
     QSet<QString> found;

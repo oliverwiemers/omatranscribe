@@ -1,32 +1,38 @@
 {
   "%1 isn't installed.": "%1 ist nicht installiert.",
+  "%1 may be the main voice of other videos in this list too. The name goes to whoever has none yet and says at least twice as much as any other.": "%1 ist vielleicht auch in anderen Videos dieser Liste die Hauptstimme. Den Namen bekommt, wer noch keinen hat und mindestens doppelt so viel sagt wie jeder andere.",
   "%1 MB": "%1 MB",
   "%1%": "%1 %",
-  "%n already there": {
-    "one": "%n schon da",
-    "other": "%n schon da"
+  "%Ln already there": {
+    "one": "%Ln schon da",
+    "other": "%Ln schon da"
   },
-  "%n didn't work": {
-    "one": "%n hat nicht geklappt",
-    "other": "%n haben nicht geklappt"
+  "%Ln didn't work": {
+    "one": "%Ln hat nicht geklappt",
+    "other": "%Ln haben nicht geklappt"
   },
-  "%n saved": {
-    "one": "%n gespeichert",
-    "other": "%n gespeichert"
+  "%Ln saved": {
+    "one": "%Ln gespeichert",
+    "other": "%Ln gespeichert"
   },
-  "%n videos": {
-    "one": "%n Video",
-    "other": "%n Videos"
+  "%Ln videos": {
+    "one": "%Ln Video",
+    "other": "%Ln Videos"
   },
-  "%n videos didn't work.": {
-    "one": "%n Video hat nicht geklappt.",
-    "other": "%n Videos haben nicht geklappt."
+  "%Ln videos didn't work.": {
+    "one": "%Ln Video hat nicht geklappt.",
+    "other": "%Ln Videos haben nicht geklappt."
   },
   "A short pause, so that YouTube doesn't block": "Kurze Pause, damit YouTube nicht sperrt",
+  "about %1 h %2 min left": "noch etwa %1 h %2 min",
+  "about %1 h left": "noch etwa %1 h",
+  "about %1 min left": "noch etwa %1 min",
   "All": "Alle",
+  "All of these videos are finished.": "Alle diese Videos sind fertig.",
   "Another Omatranscribe is downloading right now. Please try again when it's done.": "Ein anderes Omatranscribe lädt gerade herunter. Bitte versuche es noch einmal, wenn es fertig ist.",
   "Audio": "Audio",
   "Audio on or off": "Audio an oder aus",
+  "Automatic language": "Sprache automatisch",
   "Best resolution": "Beste Auflösung",
   "Can't create the folder %1.": "Der Ordner %1 lässt sich nicht anlegen.",
   "Can't write to the folder %1.": "In den Ordner %1 lässt sich nicht schreiben.",
@@ -46,20 +52,35 @@
   "F1 shows the shortcuts": "F1 zeigt die Tastenkürzel",
   "Filter by title": "Nach Titel filtern",
   "Filter the list": "Liste filtern",
+  "Finished videos": "Fertige Videos",
+  "Finished: at the end": "Fertige: am Ende",
+  "Finished: hidden": "Fertige: ausgeblendet",
+  "Finished: in place": "Fertige: am Platz",
   "Five videos in a row didn't work, the last one because: %1": "Fünf Videos hintereinander haben nicht geklappt, das letzte deshalb: %1",
   "It may work with a login: choose a browser that is signed in to YouTube.": "Mit einer Anmeldung klappt es vielleicht: Wähle einen Browser, der bei YouTube angemeldet ist.",
   "Keep going": "Weitermachen",
   "Keep the audio file": "Audiodatei behalten",
+  "Language spoken": "Gesprochene Sprache",
+  "less than a minute left": "noch unter einer Minute",
   "Link to a video, playlist or channel": "Link zu einem Video, einer Playlist oder einem Kanal",
   "Live": "Live",
   "Loading the list": "Die Liste wird geladen",
   "Looking up the link": "Der Link wird nachgeschlagen",
+  "Manage the models…": "Modelle verwalten…",
   "Members only": "Nur für Mitglieder",
-  "Models…": "Modelle…",
   "Most complete, 100 languages": "Am vollständigsten, 100 Sprachen",
+  "Name %1 in all finished videos": "%1 in allen fertigen Videos benennen",
   "Name of the speaker": "Name des Sprechers",
+  "Name the speakers of the video chosen in the list": "Sprecher des gewählten Videos benennen",
   "Name the speakers. Two with the same name become one.": "Benenne die Sprecher. Zwei mit gleichem Namen werden zusammengeführt.",
+  "Named in %Ln more videos": {
+    "one": "In %Ln weiteren Video benannt",
+    "other": "In %Ln weiteren Videos benannt"
+  },
+  "Naming": "Namen werden eingetragen",
   "No browser is signed in to YouTube.": "Kein Browser ist bei YouTube angemeldet.",
+  "No other video has an unnamed main voice": "Kein anderes Video hat eine Hauptstimme ohne Namen",
+  "No video goes by that title.": "Kein Video heißt so.",
   "None": "Keine",
   "Not out yet": "Noch nicht erschienen",
   "Open": "Öffnen",
@@ -97,12 +118,13 @@
   "Some words may be missing after %1.": "Nach %1 fehlen möglicherweise einige Wörter.",
   "Speaker %1": "Sprecher %1",
   "Speaker recognition": "Sprechererkennung",
+  "Speakers": "Sprecher",
   "Speech model": "Sprachmodell",
   "Speech models": "Sprachmodelle",
   "Start": "Starten",
-  "Start %n videos": {
-    "one": "%n Video starten",
-    "other": "%n Videos starten"
+  "Start %Ln videos": {
+    "one": "%Ln Video starten",
+    "other": "%Ln Videos starten"
   },
   "Still live": "Läuft noch live",
   "Still working. Go on in the background? You'll get a notification when it's done.": "Es läuft noch. Im Hintergrund weitermachen? Du bekommst eine Benachrichtigung, sobald alles fertig ist.",
@@ -131,6 +153,7 @@
   "This is a playlist or a channel, not a single video.": "Das ist eine Playlist oder ein Kanal, kein einzelnes Video.",
   "This page lists playlists. Paste the link of one of them.": "Diese Seite listet Playlists auf. Füge den Link einer davon ein.",
   "This speech model doesn't know the language of the video (%1). Whisper does.": "Dieses Sprachmodell kennt die Sprache des Videos nicht (%1). Whisper kennt sie.",
+  "This video has no transcript with several speakers.": "Dieses Video hat kein Transkript mit mehreren Sprechern.",
   "Tick a video in the list": "Video in der Liste an- oder abwählen",
   "Timestamps": "Zeitstempel",
   "Transcribing": "Wird transkribiert",

@@ -16,14 +16,18 @@ class VideoList : public QAbstractListModel {
     // As { name, count, ticked }, with ticked being 0, 1 for some, or 2 for all.
     Q_PROPERTY(QVariantList sections READ sections NOTIFY totalsChanged)
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
+    Q_PROPERTY(Finished finished READ finished WRITE setFinished NOTIFY finishedChanged)
     // The row of the video being worked on, or -1.
     Q_PROPERTY(int currentRow READ currentRow NOTIFY currentRowChanged)
 
 public:
-    enum Role { TitleRole = Qt::UserRole + 1, DurationRole, TickedRole, StateRole, NoteRole };
+    enum Role { TitleRole = Qt::UserRole + 1, DurationRole, TickedRole, StateRole, NoteRole, SpeakersRole };
     // Open can be ticked, and so can Failed, to try it again.
     enum State { Open, There, Working, Failed, Unavailable };
     Q_ENUM(State)
+    // Where the videos go that are There.
+    enum Finished { InPlace, Last, Hidden };
+    Q_ENUM(Finished)
 
     using QAbstractListModel::QAbstractListModel;
 
@@ -37,6 +41,8 @@ public:
     QVariantList sections() const;
     QString filter() const { return m_filter; }
     void setFilter(const QString &filter);
+    Finished finished() const { return m_finished; }
+    void setFinished(Finished finished);
     int currentRow() const;
 
     void clear();
@@ -47,6 +53,10 @@ public:
     QList<int> tickedPlaces() const;
     void setState(int place, State state, const QString &note = {});
     void setTitle(int place, const QString &title);
+    QString titleAt(int place) const { return m_entries.value(place).title; }
+    void setSpeakers(int place, int speakers);
+    // The places of those with several speakers.
+    QList<int> withSpeakers() const;
     int placeOf(int row) const { return m_rows.value(row, -1); }
 
     Q_INVOKABLE void toggle(int row);
@@ -57,6 +67,7 @@ public:
 signals:
     void totalsChanged();
     void filterChanged();
+    void finishedChanged();
     void currentRowChanged();
 
 private:
@@ -64,16 +75,22 @@ private:
         QString title, note;
         qint64 durationMs = 0;
         int section = 0;
+        int speakers = 0; // in its transcript
         State state = Open;
         bool ticked = false;
         bool canTick() const { return state == Open || state == Failed; }
     };
     static QString noteOn(ListedVideo::Obstacle obstacle);
     bool matches(const Entry &entry) const;
+    // Whether the first place comes before the second.
+    bool isBefore(int place, int other) const;
+    // Builds the rows anew, if they are to change.
+    void arrange();
     void refresh();
 
     QList<Entry> m_entries;
     QStringList m_sections;
     QList<int> m_rows; // places of those shown
     QString m_filter;
+    Finished m_finished = InPlace;
 };

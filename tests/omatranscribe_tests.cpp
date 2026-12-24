@@ -1,3 +1,4 @@
+#include <QAbstractItemModelTester>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -29,6 +30,7 @@
 #include "folderpicker.h"
 #include "collection.h"
 #include "job.h"
+#include "languages.h"
 #include "logins.h"
 #include "modelstore.h"
 #include "queue.h"
@@ -642,6 +644,67 @@ private slots:
         QCOMPARE(names.names(), (QStringList{"Bo", "Bo", "C"}));
     }
 
+    void theMainVoiceIsNamed() {
+        QTemporaryDir dir;
+        const QString chat(30, 'x');
+        const Transcript talk{"", {{0, 9000, chat + ' ' + chat + " eins.", 2, {}}, {9000, 9500, "Ja.", 1, {}},
+                                   {9500, 20000, chat + chat + " zwei.", 2, {}}, {20000, 21000, "Gut, dann bis morgen.", 3, {}}}, {}};
+        const auto styled = [&](TranscriptFormat format, const QStringList &names, bool timestamps = true) {
+            return render(format, kTalk, talk, {"m", names, timestamps});
+        };
+        const QStringList unnamed{"Sprecher 1", "Sprecher 2", "Sprecher 3"};
+        for (const bool timestamps : {true, false}) {
+            const QList<Voice> voices = voicesIn(styled(TranscriptFormat::Markdown, unnamed, timestamps));
+            QCOMPARE(voices.size(), 3);
+            QCOMPARE(voices[0].name, unnamed[0]);
+            QCOMPARE(voices[0].sample, QString("Ja."));
+            QCOMPARE(voices[1].sample, chat + ' ' + chat + " eins.");
+            QCOMPARE(voices[0].talk, 3);
+            QVERIFY(voices[1].talk > 130 && voices[1].talk < 140);
+            QCOMPARE(mainVoice(voices), 1);
+        }
+        QVERIFY(voicesIn("# Nothing\n\nin here").isEmpty());
+        QCOMPARE(mainVoice({}), -1);
+        QCOMPARE(mainVoice({{"A", 100, {}}, {"B", 51, {}}}), -1);
+        QCOMPARE(mainVoice({{"A", 50, {}}, {"B", 100, {}}}), 1);
+        QVERIFY(isUnnamed("Speaker 1") && isUnnamed("話者 12") && !isUnnamed("Ada") && !isUnnamed("Ada Lovelace"));
+
+        const QString markdown = dir.filePath("t.md"), subtitles = dir.filePath("t.srt");
+        bool named = false;
+        const auto name = [&](const QStringList &names, const QString &to) {
+            return write(markdown, styled(TranscriptFormat::Markdown, names).toUtf8())
+                && write(subtitles, styled(TranscriptFormat::Subtitles, names).toUtf8())
+                && nameMainVoice({markdown, subtitles}, to, &named).isEmpty() && named;
+        };
+        QVERIFY(name(unnamed, "Ada"));
+        QCOMPARE(speakersIn(read(markdown)), (QStringList{"Sprecher 1", "Ada", "Sprecher 3"}));
+        QVERIFY(read(subtitles).contains("Ada: ") && !read(subtitles).contains("Sprecher 2"));
+        // One who is known stays who they are, and nobody is there twice.
+        QVERIFY(!name({"Sprecher 1", "Bo", "Sprecher 3"}, "Ada"));
+        QCOMPARE(speakersIn(read(markdown)).value(1), QString("Bo"));
+        QVERIFY(!name({"Ada", "Sprecher 2", "Sprecher 3"}, "Ada"));
+        QVERIFY(!name(unnamed, " * "));
+        // Only a Markdown file tells how much each one says.
+        QVERIFY(nameMainVoice({subtitles}, "Ada", &named).isEmpty() && !named);
+        QVERIFY(!nameMainVoice({dir.filePath("none.md")}, "Ada", &named).isEmpty() && !named);
+    }
+
+    void languagesAreThoseOfTheModel() {
+        const QList<Language> whisper = languagesOf("whisper", "de"), parakeet = languagesOf("parakeet", "ja");
+        QCOMPARE(whisper.size(), 100);
+        QCOMPARE(parakeet.size(), 25);
+        QCOMPARE(whisper[0].name, QString("Deutsch"));
+        QCOMPARE(whisper[1].code, QString("en"));
+        QCOMPARE(parakeet[0].name, QString("English"));
+        QSet<QString> names;
+        for (const Language &language : whisper) {
+            names << language.name;
+            // A code for a name would mean that Qt doesn't know the language.
+            QVERIFY2(language.name.size() > 1 && language.name.toLower() != language.code, qPrintable(language.code));
+        }
+        QCOMPARE(names.size(), 100);
+    }
+
     void markdownBreaksLongTalkIntoParagraphs() {
         const QString words = QString("wort ").repeated(20).trimmed(); // 99 characters
         auto paragraphs = [](const QList<Segment> &segments) {
@@ -956,6 +1019,14 @@ private slots:
         QVERIFY(write(dir.filePath("B [4711] (2).md"), "again"));
         QCOMPARE(SavedFiles(dir.path()).transcripts(b), QStringList{dir.filePath("B [4711] (2).md")});
 
+        // How many speak is in the newest transcript.
+        const QByteArray two = "speakers:\n  - \"A\"\n  - \"B\"\n---\n\n- one\n- two\n- three\n";
+        QCOMPARE(SavedFiles(dir.path()).speakers(b), 0);
+        QVERIFY(write(dir.filePath("B [4711] (3).md"), "---\ntitle: \"B\"\n" + two));
+        QCOMPARE(SavedFiles(dir.path()).speakers(b), 2);
+        QVERIFY(write(dir.filePath("B [4711] (10).md"), "---\ntitle: \"B\"\n---\n\nspeakers:\n  - no\n"));
+        QCOMPARE(SavedFiles(dir.path()).speakers(b), 0);
+
         // A list that was renamed keeps its folder.
         Collection list = course({"x"});
         QCOMPARE(SavedFiles::folderFor(dir.path(), list), dir.filePath("Kurs - Teil - 1 [PL1]"));
@@ -1075,18 +1146,24 @@ private slots:
         Queue queue(job.get());
         QSignalSpy ended(&queue, &Queue::ended);
         queue.setPace({2, 1500}, {0, 0});
+        QCOMPARE(queue.leftMs(), -1);
         queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
+        QCOMPARE(queue.leftMs(), -1); // nobody knows yet
         QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
         QCOMPARE(queue.saved(), 2);
         QCOMPARE(studio.calls(), 4);
+        QVERIFY(queue.leftMs() >= 0 && queue.leftMs() <= 5000);
         QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
         QCOMPARE(queue.saved(), 3);
+        QCOMPARE(queue.leftMs(), -1);
 
         // Stopping doesn't wait for the pause to be over.
         QVERIFY(QDir(studio.folder()).removeRecursively());
         queue.setPace({1, 60000}, {0, 0});
         queue.start(studio.options(), course({"a", "b", "c"}), {0, 1, 2});
         QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
+        // Two pauses are what the rest takes.
+        QVERIFY(queue.leftMs() > 105000 && queue.leftMs() <= 120000);
         queue.cancel();
         QCOMPARE(queue.state(), Queue::Cancelled);
         QCOMPARE(ended.count(), 2);
@@ -1254,6 +1331,59 @@ private slots:
         list.setState(0, VideoList::There);
         QVERIFY(!list.tickedPlaces().contains(0));
         QCOMPARE(list.currentRow(), -1);
+    }
+
+    void videoListPutsFinishedOnesAside() {
+        QTemporaryDir dir;
+        JobOptions options;
+        options.outputDirectory = dir.path();
+        options.keepAudio = false;
+        const Collection collection = course({"a", "b", "c", "d", "e"});
+        VideoList list;
+        const QAbstractItemModelTester tester(&list, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const auto places = [&] {
+            QList<int> places;
+            for (int row = 0; row < list.rowCount(); ++row)
+                places << list.placeOf(row);
+            return places;
+        };
+        using Places = QList<int>;
+        list.setFinished(VideoList::Last);
+        list.grow(collection);
+        QVERIFY(QDir(dir.path()).mkdir("Kurs [PL1]"));
+        QVERIFY(write(dir.filePath("Kurs [PL1]/B [b].md"), "text"));
+        list.compare(collection, options);
+        QCOMPARE(places(), (Places{0, 2, 3, 4, 1}));
+        // The finished ones keep the order of the list among themselves.
+        QSignalSpy resets(&list, &QAbstractItemModel::modelReset);
+        list.setState(3, VideoList::Working);
+        QCOMPARE(places(), (Places{0, 2, 3, 4, 1}));
+        list.setState(3, VideoList::There);
+        QCOMPARE(places(), (Places{0, 2, 4, 1, 3}));
+        list.setState(0, VideoList::There);
+        QCOMPARE(places(), (Places{2, 4, 0, 1, 3}));
+        list.setState(1, VideoList::Open);
+        QCOMPARE(places(), (Places{1, 2, 4, 0, 3}));
+        QCOMPARE(resets.count(), 0); // so the list doesn't jump
+        // More that arrives goes before them.
+        Collection more = collection;
+        more.add(listed("f", "Video f"));
+        list.grow(more);
+        QCOMPARE(places(), (Places{1, 2, 4, 5, 0, 3}));
+
+        list.setFinished(VideoList::Hidden);
+        QCOMPARE(places(), (Places{1, 2, 4, 5}));
+        QCOMPARE(list.total(), 6);
+        list.setState(2, VideoList::There);
+        QCOMPARE(places(), (Places{1, 4, 5}));
+        list.setState(2, VideoList::Failed);
+        QCOMPARE(places(), (Places{1, 2, 4, 5}));
+        list.setFilter("a");
+        QCOMPARE(list.rowCount(), 0);
+        list.setFinished(VideoList::InPlace);
+        QCOMPARE(places(), Places{0});
+        list.setFilter({});
+        QCOMPARE(places(), (Places{0, 1, 2, 3, 4, 5}));
     }
 
     void jobSavesAudioAndTranscript() {
@@ -1665,15 +1795,22 @@ private slots:
             backend.setTimestamps(false);
             backend.setMaxResolution(0);
             backend.setCompatible(true);
+            backend.setKeepAudio(false);
             backend.setTranscript(false);
+            backend.list()->setFinished(VideoList::Last);
+            backend.setLanguage("de");
         }
         Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
         QCOMPARE(backend.model(), QString("parakeet"));
+        QVERIFY(!backend.keepAudio());
+        QCOMPARE(backend.list()->finished(), VideoList::Last);
+        // The next video may be in another language.
+        QCOMPARE(backend.language(), QString());
         QVERIFY(!backend.speakers() && !backend.markdown() && backend.subtitles() && !backend.timestamps() && backend.compatible());
         QCOMPARE(backend.maxResolution(), 0);
         QVERIFY(backend.transcript()); // what to make of a link starts afresh
 
-        QVERIFY(write(settings, "[General]\nmodel=speakers\n"));
+        QVERIFY(write(settings, "[General]\nmodel=speakers\nfinishedVideos=7\n"));
         QCOMPARE(Backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings).model(), QString("whisper"));
     }
 
@@ -1717,6 +1854,53 @@ private slots:
         QCOMPARE(problem.count(), 1);
         QVERIFY(!backend.running() && backend.login().isEmpty());
         QCOMPARE(studio.calls(), calls);
+    }
+
+    void theMainVoiceIsNamedInAllOfAList() {
+        Studio studio;
+        studio.list({"a", "b", "c", "d"});
+        const QString much(60, 'x');
+        studio.transcriber.answer = {{"de", {{0, 3000, much + '.', 0, {}}, {3000, 4000, "Ja.", 0, {}}}, {}}, {}, false, false};
+        studio.transcriber.voices.turns = {{0, 3000, 1}, {3000, 4000, 2}};
+        QVERIFY(write(studio.dir.filePath("settings.ini"), "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\nformats=5\n"));
+        Backend window(&studio.transcriber, studio.models.get(), nullptr, studio.tools, studio.dir.filePath("settings.ini"));
+        QSignalSpy named(&window, &Backend::namedInAll);
+        window.start("https://www.youtube.com/playlist?list=PL1");
+        QTRY_COMPARE_WITH_TIMEOUT(window.stage(), QString("Listed"), 10000);
+        window.start("https://www.youtube.com/playlist?list=PL1");
+        QTRY_COMPARE_WITH_TIMEOUT(window.stage(), QString("Done"), 15000);
+        QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 1, 2, 3}));
+        QVERIFY(window.voices().isEmpty());
+
+        window.showVoices(1);
+        QCOMPARE(window.voices().size(), 2);
+        QCOMPARE(window.voicesTitle(), window.list()->titleAt(1));
+        QCOMPARE(window.voices()[0].toMap()["sample"].toString(), much + '.');
+        QCOMPARE(window.mainName(), QString()); // "Speaker 1" is no name
+        window.nameVoice(1, "Bo");
+        QCOMPARE(window.mainName(), QString()); // and says little
+        window.nameVoice(0, "Ada");
+        QCOMPARE(window.mainName(), QString("Ada"));
+        const auto file = [&](const char *id, const char *ending) {
+            return QString("%1/Ein 100% gutes Gespräch [%2]%3").arg(studio.folder(), QString(id), QString(ending));
+        };
+        // Someone named the main voice of another already.
+        window.showVoices(2);
+        window.nameVoice(0, "Cy");
+        window.showVoices(1);
+        window.nameInAll();
+        QVERIFY(window.namingAll());
+        QTRY_COMPARE(named.count(), 1);
+        QCOMPARE(named[0][0].toInt(), 2);
+        QVERIFY(!window.namingAll());
+        QCOMPARE(speakersIn(read(file("a", ".md"))), (QStringList{"Ada", "Speaker 2"}));
+        QCOMPARE(speakersIn(read(file("b", ".md"))), (QStringList{"Ada", "Bo"}));
+        QCOMPARE(speakersIn(read(file("c", ".md"))), (QStringList{"Cy", "Speaker 2"}));
+        QVERIFY(read(file("d", ".srt")).contains("Ada: xxx"));
+
+        // Two who become one leave nobody to tell apart.
+        window.nameVoice(1, "Ada");
+        QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 2, 3}));
     }
 
     void modelsAreManaged() {
@@ -1955,6 +2139,20 @@ private slots:
         QCOMPARE(run({markdown}), 0);
         QCOMPARE(process.readAllStandardOutput(), QByteArray("Ada\nB\n"));
         QVERIFY(read(subtitles).contains("Ada: Eins.") && !read(subtitles).contains("C: "));
+
+        // The main voice of many, with the files that belong together.
+        const QString long1 = dir.filePath("1.md"), long2 = dir.filePath("2.md"), srt2 = dir.filePath("2.srt");
+        const Transcript talk{"", {{0, 2000, QString(50, 'x'), 1, {}}, {2000, 4000, "Zwei.", 2, {}}}, {}};
+        const TranscriptStyle style{"m", {"Speaker 1", "Speaker 2"}, true};
+        for (const QString &path : {long1, long2})
+            QVERIFY(write(path, render(TranscriptFormat::Markdown, {}, talk, style).toUtf8()));
+        QVERIFY(write(srt2, render(TranscriptFormat::Subtitles, {}, talk, style).toUtf8()));
+        QCOMPARE(run({srt2, markdown, long1, long2, "--main", "Ada"}), 0);
+        QCOMPARE(process.readAllStandardOutput(), (long1 + '\n' + long2 + '\n' + srt2 + '\n').toUtf8());
+        QVERIFY(read(srt2).contains("Ada: xxx") && read(long1).contains("**Ada**"));
+        QCOMPARE(run({long1, "--main", " "}), 2);
+        QCOMPARE(run({long1, "--main", "Bo", "--name", "Ada=Bo"}), 2);
+        QCOMPARE(run({dir.filePath("none.md"), "--main", "Ada"}), 1);
     }
 
     void commandLineManagesModels() {
@@ -2234,6 +2432,21 @@ private slots:
         QVERIFY(backend.text() && find("timestampsBox")->isEnabled());
         QVERIFY(find("modelChoice")->isVisible() && !find("resolutionChoice")->isVisible());
         QCOMPARE(find("modelChoice")->property("displayText").toString(), QString("Whisper turbo"));
+        // The languages are those of the model.
+        auto *language = find("languageChoice");
+        QCOMPARE(language->property("count").toInt(), 101);
+        QCOMPARE(language->property("displayText").toString(), QString("Automatic language"));
+        backend.setLanguage("de");
+        QCOMPARE(language->property("displayText").toString(), QString("Deutsch"));
+        backend.setModel("parakeet");
+        QCOMPARE(language->property("count").toInt(), 26);
+        QCOMPARE(language->property("displayText").toString(), QString("Deutsch"));
+        backend.setModel("whisper");
+        backend.setLanguage("ja");
+        backend.setModel("parakeet");
+        QCOMPARE(language->property("displayText").toString(), QString("Automatic language"));
+        backend.setModel("whisper");
+        backend.setLanguage("fr");
         url->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.stage(), QString("Transcribing"));
@@ -2248,6 +2461,9 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!stop->property("visible").toBool());
         QVERIFY(backend.running());
+
+        QCOMPARE(studio.transcriber.hint, QString("fr"));
+        backend.setLanguage({});
 
         studio.transcriber.wait = false;
         QTRY_COMPARE(backend.stage(), QString("Done"));
@@ -2276,8 +2492,19 @@ private slots:
         QMetaObject::invokeMethod(second, "editingFinished");
         QCOMPARE(second->property("text").toString(), QString("Speaker 2"));
 
-        // The models and what they take.
+        // The models and what they take, from the end of their list or by key.
         auto *models = window->findChild<QObject *>("modelsDialog");
+        auto *modelChoice = find("modelChoice");
+        modelChoice->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_VERIFY(modelChoice->property("popup").value<QObject *>()->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_End);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(models->property("opened").toBool());
+        QCOMPARE(modelChoice->property("currentIndex").toInt(), 0);
+        QCOMPARE(backend.model(), QString("whisper"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!models->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_M, Qt::ControlModifier);
         QTRY_VERIFY(models->property("opened").toBool());
         auto *remove = item(models->property("contentItem").value<QQuickItem *>(), "model-parakeet");
@@ -2364,8 +2591,48 @@ private slots:
         QCOMPARE(start->property("text").toString(), QString("Start"));
         url->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
 
+        // Finished videos make room, and stay in reach.
+        studio.transcriber.answer.transcript.segments[0].text = QString(50, 'x') + '.';
+        studio.transcriber.wait = true;
+        backend.list()->setFinished(VideoList::Hidden);
         click(start);
+        QTRY_COMPARE(backend.stage(), QString("Transcribing"));
+        QTRY_VERIFY(find("totalText")->isVisible() && find("totalProgress")->isVisible());
+        QCOMPARE(find("totalText")->property("text").toString(), QString("Video 1 of 2"));
+        QCOMPARE(find("totalLeft")->property("text").toString(), QString("0%")); // nobody knows yet
+        QCOMPARE(find("stageText")->property("text").toString(), QString("Transcribing"));
+        studio.transcriber.wait = false;
         QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(backend.list()->shown(), 2);
+        QVERIFY(!find("noVideos")->isVisible());
+        backend.list()->setFilter("nothing");
+        QTRY_VERIFY(find("noVideos")->isVisible());
+        backend.list()->setFilter({});
+        auto *finished = find("finishedChoice");
+        QCOMPARE(finished->property("displayText").toString(), QString("Finished: hidden"));
+        finished->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Up);
+        QCOMPARE(backend.list()->finished(), VideoList::Last);
+        QCOMPARE(backend.list()->placeOf(2), 0);
+
+        // Who speaks in one of them.
+        window->setHeight(1200);
+        QTRY_COMPARE(window->contentItem()->height(), 1200);
+        auto *voices = window->findChild<QObject *>("voicesDialog");
+        QTRY_VERIFY(find("speakersOf2") && find("speakersOf2")->isVisible());
+        QVERIFY(!find("speakersOf0")->isVisible());
+        click(find("speakersOf2"));
+        QTRY_VERIFY(voices->property("opened").toBool());
+        auto *inDialog = voices->property("contentItem").value<QQuickItem *>();
+        QCOMPARE(item(inDialog, "voiceName0")->property("text").toString(), QString("Speaker 1"));
+        backend.nameVoice(0, "Ada & Bo");
+        QVERIFY(!item(inDialog, "nameInAllButton")->isVisible()); // there is no other
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!voices->property("visible").toBool());
+        QVERIFY(!find("voicesHint")->isVisible());
+        backend.list()->setFinished(VideoList::InPlace);
+        studio.transcriber.answer.transcript.segments[0].text = "Guten Tag.";
+
         QCOMPARE(find("summary")->property("text").toString(), QString("1 saved · 1 didn't work"));
         QCOMPARE(find("openButton")->property("text").toString(), QString("Open overview"));
         QVERIFY(!find("copyButton")->isVisible() && !find("voicesHint")->isVisible());
@@ -2376,7 +2643,7 @@ private slots:
         studio.transcriber.wait = true;
         click(start);
         QTRY_COMPARE(backend.stage(), QString("Transcribing"));
-        QVERIFY(find("stageText")->property("text").toString().startsWith("Video 1 of 1 · "));
+        QVERIFY(!find("totalText")->isVisible()); // one is no list to get through
         QCOMPARE(backend.list()->currentRow(), 1);
         backend.cancel();
         QTRY_COMPARE(backend.stage(), QString("Cancelled"));

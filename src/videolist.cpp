@@ -22,12 +22,15 @@ QVariant VideoList::data(const QModelIndex &index, int role) const {
         return entry.state;
     case NoteRole:
         return entry.note;
+    case SpeakersRole:
+        return entry.speakers;
     }
     return {};
 }
 
 QHash<int, QByteArray> VideoList::roleNames() const {
-    return {{TitleRole, "title"}, {DurationRole, "duration"}, {TickedRole, "ticked"}, {StateRole, "videoState"}, {NoteRole, "note"}};
+    return {{TitleRole, "title"}, {DurationRole, "duration"}, {TickedRole, "ticked"}, {StateRole, "videoState"}, {NoteRole, "note"},
+            {SpeakersRole, "speakers"}};
 }
 
 int VideoList::ticked() const {
@@ -57,24 +60,47 @@ int VideoList::currentRow() const {
 }
 
 bool VideoList::matches(const Entry &entry) const {
+    if (m_finished == Hidden && entry.state == There)
+        return false;
     const QStringList words = m_filter.split(' ', Qt::SkipEmptyParts);
     return std::all_of(words.begin(), words.end(),
                        [&](const QString &word) { return entry.title.contains(word, Qt::CaseInsensitive); });
 }
 
+bool VideoList::isBefore(int place, int other) const {
+    const bool done = m_entries[place].state == There, otherDone = m_entries[other].state == There;
+    return m_finished == Last && done != otherDone ? otherDone : place < other;
+}
+
+void VideoList::arrange() {
+    QList<int> rows;
+    for (int place = 0; place < m_entries.size(); ++place)
+        if (matches(m_entries[place]))
+            rows << place;
+    std::sort(rows.begin(), rows.end(), [this](int a, int b) { return isBefore(a, b); });
+    if (rows == m_rows)
+        return refresh();
+    beginResetModel();
+    m_rows = rows;
+    endResetModel();
+    emit totalsChanged();
+    emit currentRowChanged();
+}
+
 void VideoList::setFilter(const QString &filter) {
     if (filter == m_filter)
         return;
-    beginResetModel();
     m_filter = filter;
-    m_rows.clear();
-    for (int place = 0; place < m_entries.size(); ++place)
-        if (matches(m_entries[place]))
-            m_rows << place;
-    endResetModel();
+    arrange();
     emit filterChanged();
-    emit totalsChanged();
-    emit currentRowChanged();
+}
+
+void VideoList::setFinished(Finished finished) {
+    if (finished == m_finished)
+        return;
+    m_finished = finished;
+    arrange();
+    emit finishedChanged();
 }
 
 void VideoList::clear() {
@@ -126,7 +152,9 @@ void VideoList::grow(const Collection &collection) {
         if (matches(entry))
             rows << place;
     }
-    if (!rows.isEmpty()) {
+    if (!rows.isEmpty() && !m_rows.isEmpty() && isBefore(rows.first(), m_rows.last())) {
+        arrange();
+    } else if (!rows.isEmpty()) {
         beginInsertRows({}, int(m_rows.size()), int(m_rows.size() + rows.size()) - 1);
         m_rows << rows;
         endInsertRows();
@@ -144,6 +172,7 @@ void VideoList::compare(const Collection &collection, const JobOptions &options)
     for (int place = 0; place < m_entries.size(); ++place) {
         Entry &entry = m_entries[place];
         const ListedVideo &video = collection.videos[place];
+        entry.speakers = files.speakers(video);
         const State state = !files.missing(here, video).wantsAnything() ? There : video.canGet(bool(options.login)) ? Open : Unavailable;
         if (state == entry.state || (state == Open && entry.state == Failed))
             continue;
@@ -152,7 +181,7 @@ void VideoList::compare(const Collection &collection, const JobOptions &options)
         // Not everyone with a login is a member, so those videos are to be chosen.
         entry.ticked = state == Open && entry.section == 0 && video.obstacle == ListedVideo::None;
     }
-    refresh();
+    arrange();
 }
 
 QList<int> VideoList::tickedPlaces() const {
@@ -171,8 +200,31 @@ void VideoList::setState(int place, State state, const QString &note) {
     entry.note = note;
     // One that failed stays ticked, to be tried again with the next start.
     entry.ticked = entry.ticked && state != There;
-    if (const int row = int(m_rows.indexOf(place)); row >= 0)
-        emit dataChanged(index(row), index(row));
+    // One row at a time, so that the list doesn't jump under someone's eyes.
+    const int row = int(m_rows.indexOf(place));
+    if (!matches(entry)) {
+        if (row >= 0) {
+            beginRemoveRows({}, row, row);
+            m_rows.removeAt(row);
+            endRemoveRows();
+        }
+    } else {
+        QList<int> rows = m_rows;
+        rows.removeOne(place);
+        const auto at = std::lower_bound(rows.begin(), rows.end(), place, [this](int a, int b) { return isBefore(a, b); });
+        const int now = int(at - rows.begin());
+        rows.insert(now, place);
+        if (row < 0) {
+            beginInsertRows({}, now, now);
+            m_rows = rows;
+            endInsertRows();
+        } else if (now != row) {
+            beginMoveRows({}, row, row, {}, now > row ? now + 1 : now);
+            m_rows = rows;
+            endMoveRows();
+        }
+        emit dataChanged(index(now), index(now));
+    }
     emit totalsChanged();
     emit currentRowChanged();
 }
@@ -183,6 +235,22 @@ void VideoList::setTitle(int place, const QString &title) {
     m_entries[place].title = title;
     if (const int row = int(m_rows.indexOf(place)); row >= 0)
         emit dataChanged(index(row), index(row), {TitleRole});
+}
+
+void VideoList::setSpeakers(int place, int speakers) {
+    if (place < 0 || place >= m_entries.size())
+        return;
+    m_entries[place].speakers = speakers;
+    if (const int row = int(m_rows.indexOf(place)); row >= 0)
+        emit dataChanged(index(row), index(row), {SpeakersRole});
+}
+
+QList<int> VideoList::withSpeakers() const {
+    QList<int> places;
+    for (int place = 0; place < m_entries.size(); ++place)
+        if (m_entries[place].speakers > 1)
+            places << place;
+    return places;
 }
 
 void VideoList::toggle(int row) {

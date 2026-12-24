@@ -9,11 +9,13 @@
 #include <QGuiApplication>
 #include <QMetaEnum>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <QWindow>
 #include <algorithm>
 
 #include "folderpicker.h"
+#include "languages.h"
 #include "modelstore.h"
 #include "savedfiles.h"
 
@@ -37,6 +39,9 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
     m_options.timestamps = m_settings.value("timestamps", m_options.timestamps).toBool();
     m_options.maxResolution = m_settings.value("maxResolution", m_options.maxResolution).toInt();
     m_options.compatible = m_settings.value("compatible", m_options.compatible).toBool();
+    m_options.keepAudio = m_settings.value("keepAudio", m_options.keepAudio).toBool();
+    m_list.setFinished(VideoList::Finished(std::clamp(m_settings.value("finishedVideos").toInt(), 0, int(VideoList::Hidden))));
+    connect(&m_list, &VideoList::finishedChanged, this, [this] { m_settings.setValue("finishedVideos", int(m_list.finished())); });
 
     connect(this, &Backend::optionsChanged, this, &Backend::modelsChanged);
     connect(this, &Backend::optionsChanged, this, &Backend::compareList);
@@ -55,7 +60,8 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
         if (m_job.isCollection())
             return readList(m_job.options().url);
         m_names = SpeakerNames(m_job.transcriptPaths(), m_job.speakerNames());
-        m_voices = summarizeSpeakers(m_job.transcript());
+        for (const SpeakerSummary &speaker : summarizeSpeakers(m_job.transcript()))
+            m_voices << Voice{{}, speaker.talkMs, speaker.sample};
         emit voicesChanged();
         ended();
     });
@@ -78,9 +84,11 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FolderPicker *pic
     connect(&m_queue, &Queue::skippedOne, this, [this](int place) { m_list.setState(place, VideoList::There); });
     connect(&m_queue, &Queue::finishedOne, this, [this](int place) {
         m_list.setTitle(place, m_job.video().title);
-        if (m_job.stage() == Job::Done)
+        if (m_job.stage() == Job::Done) {
+            if (m_job.transcriptPaths().value(0).endsWith(".md"))
+                m_list.setSpeakers(place, int(m_job.speakerNames().size()));
             m_list.setState(place, VideoList::There, m_job.warnings().join(' '));
-        else
+        } else
             m_list.setState(place, VideoList::Failed, m_job.failure());
     });
     connect(&m_queue, &Queue::ended, this, [this] {
@@ -116,18 +124,33 @@ void Backend::setVideo(bool on) {
     emit optionsChanged();
 }
 
-void Backend::setKeepAudio(bool on) {
-    m_options.keepAudio = on;
-    emit optionsChanged();
-}
-
 template <typename T> void Backend::choose(T &option, const T &value, const char *key) {
     option = value;
     m_settings.setValue(key, value);
     emit optionsChanged();
 }
 
-void Backend::setModel(const QString &key) { choose(m_options.model, key, "model"); }
+void Backend::setKeepAudio(bool on) { choose(m_options.keepAudio, on, "keepAudio"); }
+
+void Backend::setModel(const QString &key) {
+    const QList<Language> known = languagesOf(key, {});
+    if (std::none_of(known.begin(), known.end(), [this](const Language &each) { return each.code == m_options.language; }))
+        m_options.language.clear();
+    choose(m_options.model, key, "model");
+}
+
+void Backend::setLanguage(const QString &code) {
+    m_options.language = code;
+    emit optionsChanged();
+}
+
+QVariantList Backend::languages(const QString &model, const QString &own) {
+    QVariantList list;
+    for (const Language &language : languagesOf(model, own.section('-', 0, 0)))
+        list << QVariantMap{{"code", language.code}, {"name", language.name}};
+    return list;
+}
+
 void Backend::setSpeakers(bool on) { choose(m_options.speakers, on, "speakers"); }
 void Backend::setTimestamps(bool on) { choose(m_options.timestamps, on, "timestamps"); }
 void Backend::setMaxResolution(int resolution) { choose(m_options.maxResolution, resolution, "maxResolution"); }
@@ -228,27 +251,112 @@ QVariantMap Backend::listProgress() const {
             {"saved", m_queue.saved()},
             {"skipped", m_queue.skipped()},
             {"failed", m_queue.failed()},
+            {"left", m_queue.leftMs()},
             {"index", m_queue.indexPath()}};
 }
 
 QVariantList Backend::voices() const {
     qint64 total = 0;
-    for (const SpeakerSummary &voice : m_voices)
-        total += voice.talkMs;
+    for (const Voice &voice : m_voices)
+        total += voice.talk;
     QVariantList list;
     for (qsizetype i = 0; i < m_voices.size(); ++i)
         list << QVariantMap{{"name", m_names.names().value(i)},
-                            {"share", total > 0 ? double(m_voices[i].talkMs) / double(total) : 0},
+                            {"share", total > 0 ? double(m_voices[i].talk) / double(total) : 0},
                             {"sample", m_voices[i].sample}};
     return list;
+}
+
+void Backend::clearVoices() {
+    m_names = {};
+    m_voices.clear();
+    m_voicesPlace = -1;
+    emit voicesChanged();
+}
+
+void Backend::showVoices(int row) {
+    clearVoices();
+    const int place = m_list.placeOf(row);
+    if (place < 0)
+        return;
+    // Only the Markdown one tells who is in it.
+    const QStringList paths = SavedFiles(m_listFolder).transcripts(m_reader.collection().videos[place]);
+    if (!paths.value(0).endsWith(".md"))
+        return;
+    QString text;
+    if (const QString reason = readText(paths.first(), &text); !reason.isEmpty()) {
+        emit problem(reason);
+        return;
+    }
+    m_voices = voicesIn(text);
+    QStringList names;
+    for (const Voice &voice : std::as_const(m_voices))
+        names << voice.name;
+    m_names = SpeakerNames(paths, names);
+    m_voicesPlace = place;
+    emit voicesChanged();
+}
+
+QString Backend::mainName() const {
+    // Two of the voices may be one person by now.
+    QList<Voice> people;
+    for (qsizetype i = 0; i < m_voices.size(); ++i) {
+        const QString name = m_names.names().value(i);
+        const auto known = std::find_if(people.begin(), people.end(), [&](const Voice &each) { return each.name == name; });
+        if (known == people.end())
+            people << Voice{name, m_voices[i].talk, {}};
+        else
+            known->talk += m_voices[i].talk;
+    }
+    const int main = mainVoice(people);
+    if (m_voicesPlace < 0 || main < 0 || isUnnamed(people[main].name))
+        return {};
+    const QList<int> places = m_list.withSpeakers();
+    const bool alone = std::all_of(places.begin(), places.end(), [this](int place) { return place == m_voicesPlace; });
+    return alone ? QString() : people[main].name;
+}
+
+void Backend::nameInAll() {
+    if (namingAll() || mainName().isEmpty())
+        return;
+    const SavedFiles files(m_listFolder);
+    for (const int place : m_list.withSpeakers())
+        if (place != m_voicesPlace)
+            m_toName << files.transcripts(m_reader.collection().videos[place]);
+    m_nameForAll = mainName();
+    m_namedCount = 0;
+    emit voicesChanged();
+    nameNext();
+}
+
+// One at a time, because there may be hundreds and the window is in use.
+void Backend::nameNext() {
+    QString reason;
+    if (!m_toName.isEmpty()) {
+        bool done = false;
+        reason = nameMainVoice(m_toName.takeFirst(), m_nameForAll, &done);
+        m_namedCount += done;
+        if (reason.isEmpty())
+            return QTimer::singleShot(0, this, &Backend::nameNext);
+        m_toName.clear();
+    }
+    m_nameForAll.clear();
+    emit voicesChanged();
+    if (reason.isEmpty())
+        emit namedInAll(m_namedCount);
+    else
+        emit problem(tr("Saving the transcript failed: %1").arg(reason));
 }
 
 void Backend::nameVoice(int index, const QString &name) {
     const QStringList before = m_names.names();
     if (const QString reason = m_names.rename(index, name); !reason.isEmpty())
         emit problem(tr("Saving the transcript failed: %1").arg(reason));
-    else if (m_names.names() != before)
+    else if (m_names.names() != before) {
+        const QStringList now = m_names.names();
+        m_list.setSpeakers(m_voicesPlace, int(QSet<QString>(now.begin(), now.end()).size()));
         emit named();
+    }
     // Also when nothing changed: a field that was emptied shows its name again.
     emit voicesChanged();
 }
@@ -301,9 +409,7 @@ void Backend::start(const QString &link, bool playlist) {
             return;
         }
     }
-    m_names = {};
-    m_voices.clear();
-    emit voicesChanged();
+    clearVoices();
     if (isListed(link, playlist)) {
         if (m_list.ticked() == 0)
             return;
@@ -329,6 +435,7 @@ void Backend::reload() {
         return;
     m_keepRunning = std::make_unique<QEventLoopLocker>();
     m_queue.reset();
+    clearVoices();
     m_list.clear();
     readList(m_listUrl);
 }
@@ -423,7 +530,7 @@ void Backend::announce() {
     const QString folder = listed() ? m_queue.folder() : m_job.options().outputDirectory;
     QStringList lines{failed ? failure() : tr("Saved to %1").arg(shortPath(folder))};
     if (listed() && m_queue.failed() > 0)
-        lines.prepend(tr("%n videos didn't work.", "", m_queue.failed()));
+        lines.prepend(tr("%Ln videos didn't work.", "", m_queue.failed()));
     QDBusMessage message = QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                                           "org.freedesktop.Notifications", "Notify");
     message << QString("Omatranscribe") << uint(0) << QString("omatranscribe")

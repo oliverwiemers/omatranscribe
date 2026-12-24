@@ -14,16 +14,24 @@ namespace {
 
 const QStringList kPictures{"mkv", "mp4", "webm"}, kSounds{"opus", "m4a", "mp3", "ogg", "aac", "flac", "wav"};
 
-// The simple values in the front matter of a transcript.
-QHash<QString, QString> frontMatter(const QString &path) {
+// The simple values in the front matter of a transcript, and how many speakers
+// it lists.
+QHash<QString, QString> frontMatter(const QString &path, int *speakers) {
     QHash<QString, QString> values;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.readLine() != "---\n")
         return values;
+    *speakers = 0;
+    QString key;
     for (int line = 0; line < 100 && !file.atEnd(); ++line) {
         const QString text = QString::fromUtf8(file.readLine()).trimmed();
         if (text == "---")
             return values;
+        if (text.startsWith("- ")) {
+            *speakers += key == "speakers:";
+            continue;
+        }
+        key = text;
         const QString value = text.section(": ", 1);
         const QJsonArray parsed = QJsonDocument::fromJson('[' + value.toUtf8() + ']').array();
         values[text.section(": ", 0, 0)] = parsed.size() == 1 && parsed[0].isString() ? parsed[0].toString() : value;
@@ -46,11 +54,12 @@ SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
         m_files[id] << file;
         if (file.ending != "md")
             continue;
-        const QHash<QString, QString> values = frontMatter(QDir(folder).filePath(name));
+        int speakers = 0;
+        const QHash<QString, QString> values = frontMatter(QDir(folder).filePath(name), &speakers);
         if (values.contains("url"))
             m_idsByUrl[values["url"]] = id;
-        if (values.contains("title"))
-            m_details[id] = {values["title"], values["published"], values["duration"]};
+        if (values.contains("title") && file.copy > m_details.value(id).copy)
+            m_details[id] = {values["title"], values["published"], values["duration"], speakers, file.copy};
     }
 }
 

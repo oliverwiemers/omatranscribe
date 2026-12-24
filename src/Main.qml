@@ -92,12 +92,25 @@ ApplicationWindow {
     function summary(progress) {
         const parts = []
         if (progress.saved > 0)
-            parts.push(qsTr("%n saved", "", progress.saved))
+            parts.push(qsTr("%Ln saved", "", progress.saved))
         if (progress.skipped > 0)
-            parts.push(qsTr("%n already there", "", progress.skipped))
+            parts.push(qsTr("%Ln already there", "", progress.skipped))
         if (progress.failed > 0)
-            parts.push(qsTr("%n didn't work", "", progress.failed))
+            parts.push(qsTr("%Ln didn't work", "", progress.failed))
         return parts.join(" · ")
+    }
+    // Roughly, because it is a guess.
+    function timeLeft(ms) {
+        const minutes = ms / 60000
+        if (minutes < 1)
+            return qsTr("less than a minute left")
+        if (minutes < 57.5)
+            return qsTr("about %1 min left").arg(win.number(minutes < 10 ? Math.ceil(minutes) : Math.round(minutes / 5) * 5))
+        const tens = Math.round(minutes / 10)
+        const hours = Math.floor(tens / 6)
+        if (minutes >= 600 || tens % 6 === 0)
+            return qsTr("about %1 h left").arg(win.number(minutes >= 600 ? Math.round(minutes / 60) : hours))
+        return qsTr("about %1 h %2 min left").arg(win.number(hours)).arg(win.number(tens % 6 * 10))
     }
     function modelName(key) {
         switch (key) {
@@ -142,6 +155,7 @@ ApplicationWindow {
     Shortcut { sequence: "Escape"; enabled: backend.running && !stopDialog.visible; onActivated: win.stop() }
     Shortcut { sequence: "Ctrl+R"; enabled: win.listShown && !backend.running; onActivated: backend.reload() }
     Shortcut { sequence: "Ctrl+F"; enabled: win.listShown; onActivated: filterField.forceActiveFocus() }
+    Shortcut { sequence: "Ctrl+N"; enabled: win.listShown; onActivated: videos.nameSpeakers() }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+W"; onActivated: win.close() }
@@ -161,6 +175,10 @@ ApplicationWindow {
         target: backend
         function onCopied() { win.notice = qsTr("Copied"); noticeTimer.restart() }
         function onNamed() { win.notice = qsTr("Saved in the transcript"); noticeTimer.restart() }
+        function onNamedInAll(count) {
+            win.notice = count > 0 ? qsTr("Named in %Ln more videos", "", count) : qsTr("No other video has an unnamed main voice")
+            noticeTimer.restart()
+        }
         function onProblem(message) { win.notice = message; noticeTimer.restart() }
     }
 
@@ -200,6 +218,68 @@ ApplicationWindow {
             color: theme.colors.lighter_background || theme.background
             border.color: theme.colors.selection || theme.foreground
             radius: Math.min(4, theme.radius)
+        }
+    }
+
+    // Who is who, with something each one says to tell by.
+    component VoiceNames: ColumnLayout {
+        id: voiceNames
+        property bool shown: true
+        readonly property color quiet: theme.colors.light_foreground || theme.foreground
+        Layout.fillWidth: true
+        visible: voices.count > 0
+        spacing: 10
+
+        Label {
+            objectName: "voicesHint"
+            Layout.fillWidth: true
+            text: qsTr("Name the speakers. Two with the same name become one.")
+            color: voiceNames.quiet
+            wrapMode: Text.Wrap
+        }
+        Repeater {
+            id: voices
+            // The count, so a change doesn't rebuild the field someone is in.
+            model: voiceNames.shown ? backend.voices.length : 0
+            delegate: RowLayout {
+                id: voice
+                required property int index
+                readonly property var details: backend.voices[index] || { name: "", share: 0, sample: "" }
+                Layout.fillWidth: true
+                spacing: 12
+
+                TextField {
+                    objectName: "voiceName" + voice.index
+                    Layout.preferredWidth: 170
+                    implicitHeight: 40
+                    topPadding: 8
+                    bottomPadding: 8
+                    text: voice.details.name
+                    selectByMouse: true
+                    maximumLength: 60
+                    Accessible.name: qsTr("Name of the speaker")
+                    onActiveFocusChanged: if (activeFocus) selectAll()
+                    onEditingFinished: {
+                        if (text !== voice.details.name)
+                            backend.nameVoice(voice.index, text)
+                        // Typing ended the binding; the name may have been tidied.
+                        text = Qt.binding(() => voice.details.name)
+                    }
+                }
+                Label {
+                    Layout.preferredWidth: 40
+                    horizontalAlignment: Text.AlignRight
+                    text: qsTr("%1%").arg(Math.round(voice.details.share * 100).toLocaleString(Qt.locale(translator.language), 'f', 0))
+                    color: voiceNames.quiet
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: voice.details.sample
+                    textFormat: Text.PlainText
+                    color: voiceNames.quiet
+                    elide: Text.ElideRight
+                }
+            }
         }
     }
 
@@ -326,34 +406,56 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
             }
 
-            RowLayout {
+            GridLayout {
                 Layout.fillWidth: true
-                spacing: 12
+                columnSpacing: 12
+                rowSpacing: 4
                 visible: backend.transcript && !win.working
+                readonly property bool narrow: width < 500
+                columns: narrow ? 2 : 3
                 enabled: !backend.running
 
                 Choice {
                     objectName: "modelChoice"
                     Layout.fillWidth: true
-                    Layout.minimumWidth: 150
+                    Layout.preferredWidth: 170
                     readonly property list<string> keys: ["whisper", "parakeet"]
-                    model: keys.map(key => win.modelName(key) + " · " + win.modelNote(key))
+                    model: [...keys.map(key => win.modelName(key) + " · " + win.modelNote(key)), qsTr("Manage the models…")]
                     displayText: win.modelName(backend.model)
                     popup.width: Math.max(width, 420)
                     currentIndex: keys.indexOf(backend.model)
-                    onActivated: index => backend.model = keys[index]
+                    onActivated: index => {
+                        if (index < keys.length) {
+                            backend.model = keys[index]
+                        } else {
+                            currentIndex = Qt.binding(() => keys.indexOf(backend.model))
+                            modelsDialog.open()
+                        }
+                    }
                     Accessible.name: qsTr("Speech model")
+                }
+                Choice {
+                    objectName: "languageChoice"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 170
+                    // Those the model knows; the first few letters lead to one.
+                    readonly property var languages: backend.languages(backend.model, translator.language)
+                    readonly property int chosen: languages.findIndex(language => language.code === backend.language) + 1
+                    model: [qsTr("Automatic language"), ...languages.map(language => language.name)]
+                    // Other languages take the place of the chosen one.
+                    onModelChanged: currentIndex = Qt.binding(() => chosen)
+                    currentIndex: chosen
+                    onActivated: index => backend.language = index > 0 ? languages[index - 1].code : ""
+                    popup.width: Math.max(width, 240)
+                    Accessible.name: qsTr("Language spoken")
                 }
                 CheckBox {
                     objectName: "speakersBox"
+                    Layout.columnSpan: parent.narrow ? 2 : 1
+                    Layout.leftMargin: parent.narrow ? -8 : 0
                     text: qsTr("Tell speakers apart")
                     checked: backend.speakers
                     onToggled: backend.speakers = checked
-                }
-                PlainButton {
-                    objectName: "modelsButton"
-                    text: qsTr("Models…")
-                    onClicked: modelsDialog.open()
                 }
             }
 
@@ -445,7 +547,7 @@ ApplicationWindow {
                 AccentButton {
                     id: startButton
                     objectName: "startButton"
-                    text: win.listed ? qsTr("Start %n videos", "", backend.list.ticked) : qsTr("Start")
+                    text: win.listed ? qsTr("Start %Ln videos", "", backend.list.ticked) : qsTr("Start")
                     visible: !backend.running
                     enabled: backend.canStart && urlField.text.trim() !== "" && (!win.listed || backend.list.ticked > 0)
                     onClicked: win.start()
@@ -485,6 +587,32 @@ ApplicationWindow {
                     anchors.margins: 20
                     spacing: 10
 
+                    // All of the list, and below it the video it is at.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: win.working && backend.listProgress.count > 1
+                        Label {
+                            objectName: "totalText"
+                            Layout.fillWidth: true
+                            text: qsTr("Video %1 of %2").arg(win.number(backend.listProgress.position + 1)).arg(win.number(backend.listProgress.count))
+                                  + (backend.listProgress.failed > 0 ? " · " + qsTr("%Ln didn't work", "", backend.listProgress.failed) : "")
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            objectName: "totalLeft"
+                            text: qsTr("%1%").arg(win.number(Math.floor(totalProgress.value * 100)))
+                                  + (backend.listProgress.left >= 0 ? " · " + win.timeLeft(backend.listProgress.left) : "")
+                            color: win.quiet
+                        }
+                    }
+                    ProgressBar {
+                        id: totalProgress
+                        objectName: "totalProgress"
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 8
+                        visible: win.working && backend.listProgress.count > 1
+                        value: backend.listProgress.count > 0 ? backend.listProgress.position / backend.listProgress.count : 0
+                    }
                     Label {
                         objectName: "jobTitle"
                         Layout.fillWidth: true
@@ -503,10 +631,7 @@ ApplicationWindow {
                         Label {
                             objectName: "stageText"
                             Layout.fillWidth: true
-                            text: win.working
-                                  ? qsTr("Video %1 of %2").arg(win.number(backend.listProgress.position + 1)).arg(win.number(backend.listProgress.count))
-                                    + " · " + win.stageText()
-                                  : win.stageText()
+                            text: win.stageText()
                             color: backend.stage === "Failed" ? win.wrong : win.done ? theme.accent : win.quiet
                             elide: Text.ElideRight
                         }
@@ -586,60 +711,9 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
                     }
 
-                    // Who is who, with something each one says to tell by.
-                    Label {
-                        objectName: "voicesHint"
-                        Layout.fillWidth: true
+                    VoiceNames {
                         Layout.topMargin: 8
-                        visible: voices.count > 0
-                        text: qsTr("Name the speakers. Two with the same name become one.")
-                        color: win.quiet
-                        wrapMode: Text.Wrap
-                    }
-                    Repeater {
-                        id: voices
-                        // The count, so a change doesn't rebuild the field someone is in.
-                        model: win.done ? backend.voices.length : 0
-                        delegate: RowLayout {
-                            id: voice
-                            required property int index
-                            readonly property var details: backend.voices[index] || { name: "", share: 0, sample: "" }
-                            Layout.fillWidth: true
-                            spacing: 12
-
-                            TextField {
-                                id: nameField
-                                objectName: "voiceName" + voice.index
-                                Layout.preferredWidth: 170
-                                implicitHeight: 40
-                                topPadding: 8
-                                bottomPadding: 8
-                                text: voice.details.name
-                                selectByMouse: true
-                                maximumLength: 60
-                                Accessible.name: qsTr("Name of the speaker")
-                                onActiveFocusChanged: if (activeFocus) selectAll()
-                                onEditingFinished: {
-                                    if (text !== voice.details.name)
-                                        backend.nameVoice(voice.index, text)
-                                    // Typing ended the binding; the name may have been tidied.
-                                    text = Qt.binding(() => voice.details.name)
-                                }
-                            }
-                            Label {
-                                Layout.preferredWidth: 40
-                                horizontalAlignment: Text.AlignRight
-                                text: qsTr("%1%").arg(win.number(Math.round(voice.details.share * 100)))
-                                color: win.quiet
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                text: voice.details.sample
-                                textFormat: Text.PlainText
-                                color: win.quiet
-                                elide: Text.ElideRight
-                            }
-                        }
+                        shown: win.done && !win.listShown
                     }
                 }
             }
@@ -678,7 +752,7 @@ ApplicationWindow {
                             elide: Text.ElideRight
                         }
                         Label {
-                            text: qsTr("%n videos", "", backend.list.total)
+                            text: qsTr("%Ln videos", "", backend.list.total)
                             color: win.quiet
                         }
                         PlainButton {
@@ -719,13 +793,18 @@ ApplicationWindow {
                             }
                         }
                     }
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: 12
+                        columnSpacing: 12
+                        rowSpacing: 8
+                        // The filter gets a line of its own in a narrow window.
+                        readonly property bool narrow: width < 500
+                        columns: narrow ? 2 : 3
 
                         TextField {
                             id: filterField
                             objectName: "filterField"
+                            Layout.columnSpan: parent.narrow ? 2 : 1
                             Layout.fillWidth: true
                             implicitHeight: 40
                             topPadding: 8
@@ -742,8 +821,19 @@ ApplicationWindow {
                             }
                         }
                         Choice {
+                            objectName: "finishedChoice"
+                            Layout.fillWidth: parent.narrow
+                            Layout.preferredWidth: 190
+                            // As in VideoList::Finished.
+                            model: [qsTr("Finished: in place"), qsTr("Finished: at the end"), qsTr("Finished: hidden")]
+                            currentIndex: backend.list.finished
+                            onActivated: index => backend.list.finished = index
+                            Accessible.name: qsTr("Finished videos")
+                        }
+                        Choice {
                             objectName: "tickChoice"
-                            Layout.preferredWidth: 160
+                            Layout.fillWidth: parent.narrow
+                            Layout.preferredWidth: 150
                             enabled: !backend.running
                             readonly property list<int> counts: [10, 25, 50, 100]
                             model: [qsTr("All"), qsTr("None"), ...counts.map(each => qsTr("The first %1").arg(each))]
@@ -773,6 +863,22 @@ ApplicationWindow {
                         Keys.onSpacePressed: backend.list.toggle(currentIndex)
                         Keys.onReturnPressed: win.start()
 
+                        function nameSpeakers() {
+                            if (count > 0)
+                                voicesDialog.show(currentIndex)
+                        }
+
+                        Label {
+                            objectName: "noVideos"
+                            anchors.fill: parent
+                            visible: videos.count === 0 && backend.list.total > 0
+                            text: backend.list.filter ? qsTr("No video goes by that title.") : qsTr("All of these videos are finished.")
+                            color: win.quiet
+                            wrapMode: Text.Wrap
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+
                         // Follows the work along.
                         Connections {
                             target: backend.list
@@ -790,6 +896,7 @@ ApplicationWindow {
                             required property bool ticked
                             required property int videoState
                             required property string note
+                            required property int speakers
                             // As in VideoList::State.
                             readonly property bool open: videoState === 0 || videoState === 3
                             readonly property bool there: videoState === 1
@@ -823,6 +930,8 @@ ApplicationWindow {
 
                                 CheckBox {
                                     Layout.preferredWidth: 40
+                                    // Its own height would push the row's text down.
+                                    Layout.preferredHeight: 36
                                     visible: !row.there && !row.working
                                     enabled: row.open && !backend.running
                                     checked: row.ticked
@@ -868,7 +977,25 @@ ApplicationWindow {
                                     }
                                 }
                                 Label {
+                                    objectName: "speakersOf" + row.index
                                     Layout.leftMargin: 8
+                                    visible: row.there && row.speakers > 1
+                                    text: qsTr("Speakers")
+                                    color: theme.accent
+                                    Accessible.role: Accessible.Button
+                                    Accessible.onPressAction: voicesDialog.show(row.index)
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        anchors.margins: -8
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            videos.currentIndex = row.index
+                                            voicesDialog.show(row.index)
+                                        }
+                                    }
+                                }
+                                Label {
+                                    Layout.leftMargin: row.there && row.speakers > 1 ? 12 : 8
                                     text: row.there ? qsTr("Open") : row.duration
                                     color: row.there ? theme.accent : win.quiet
                                 }
@@ -876,16 +1003,6 @@ ApplicationWindow {
                         }
                     }
                 }
-            }
-
-            Label {
-                objectName: "notice"
-                Layout.fillWidth: true
-                visible: text !== ""
-                text: win.notice
-                textFormat: Text.PlainText
-                color: theme.accent
-                wrapMode: Text.Wrap
             }
 
             Item { Layout.fillHeight: true; visible: !win.listShown }
@@ -897,6 +1014,32 @@ ApplicationWindow {
                 font.pixelSize: 12
                 horizontalAlignment: Text.AlignHCenter
             }
+        }
+    }
+
+    // Over the rest, because a list can be longer than the window.
+    Rectangle {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 16
+        width: Math.min(notice.implicitWidth + 32, parent.width - 32)
+        height: notice.implicitHeight + 20
+        // The dialog has it too.
+        visible: win.notice !== "" && !voicesDialog.visible
+        color: theme.colors.lighter_background || theme.background
+        border.color: theme.accent
+        radius: Math.min(8, theme.radius)
+
+        Label {
+            id: notice
+            objectName: "notice"
+            anchors.centerIn: parent
+            width: parent.width - 32
+            text: win.notice
+            textFormat: Text.PlainText
+            color: theme.accent
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
         }
     }
 
@@ -966,6 +1109,93 @@ ApplicationWindow {
                             win.leaving = true
                             win.close()
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // The speakers of one video in the list.
+    Dialog {
+        id: voicesDialog
+        objectName: "voicesDialog"
+        function show(row) {
+            backend.showVoices(row)
+            if (backend.voices.length > 0) {
+                open()
+            } else {
+                win.notice = qsTr("This video has no transcript with several speakers.")
+                noticeTimer.restart()
+            }
+        }
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(640, win.width - 32)
+        modal: true
+        Overlay.modal: Rectangle { color: "#99000000" }
+        padding: 24
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        contentItem: Flickable {
+            implicitHeight: Math.min(contentHeight, win.height - 80)
+            contentHeight: voicesColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+
+            ColumnLayout {
+                id: voicesColumn
+                width: parent.width
+                spacing: 16
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                Label {
+                    Layout.fillWidth: true
+                    text: backend.voicesTitle
+                    textFormat: Text.PlainText
+                    horizontalAlignment: Text.AlignLeft
+                    font.pixelSize: 18
+                    elide: Text.ElideRight
+                    maximumLineCount: 2
+                    wrapMode: Text.Wrap
+                }
+                VoiceNames { shown: voicesDialog.visible }
+                // A channel has one voice in most of its videos.
+                Label {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 8
+                    visible: nameInAllButton.visible
+                    text: qsTr("%1 may be the main voice of other videos in this list too. The name goes to whoever has none yet and says at least twice as much as any other.").arg(backend.mainName)
+                    textFormat: Text.PlainText
+                    color: win.quiet
+                    wrapMode: Text.Wrap
+                }
+                PlainButton {
+                    id: nameInAllButton
+                    objectName: "nameInAllButton"
+                    Layout.leftMargin: -12
+                    visible: backend.mainName !== ""
+                    enabled: !backend.namingAll
+                    text: backend.namingAll ? qsTr("Naming") : qsTr("Name %1 in all finished videos").arg(backend.mainName.replace(/&/g, "&&"))
+                    onClicked: backend.nameInAll()
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        text: win.notice
+                        textFormat: Text.PlainText
+                        color: theme.accent
+                        wrapMode: Text.Wrap
+                    }
+                    PlainButton {
+                        text: qsTr("Close")
+                        onClicked: voicesDialog.close()
                     }
                 }
             }
@@ -1082,6 +1312,7 @@ ApplicationWindow {
                     { keys: "Ctrl+M", action: qsTr("Speech models") },
                     { keys: "Ctrl+F", action: qsTr("Filter the list") },
                     { keys: "Ctrl+R", action: qsTr("Reload the list") },
+                    { keys: "Ctrl+N", action: qsTr("Name the speakers of the video chosen in the list") },
                     { keys: "Space", action: qsTr("Tick a video in the list") },
                     { keys: "Ctrl+O", action: qsTr("Open transcript") },
                     { keys: "Ctrl+Shift+C", action: qsTr("Copy transcript") },

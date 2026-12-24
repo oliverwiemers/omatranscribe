@@ -14,6 +14,8 @@ public:
 
     // The newest of each format, Markdown first.
     QStringList transcripts(const ListedVideo &video) const;
+    // How many speakers the Markdown transcript lists.
+    int speakers(const ListedVideo &video) const { return m_details.value(idOf(video)).speakers; }
     // The video file, or else the audio.
     QString media(const ListedVideo &video) const;
     // The options to get what is still missing; they want nothing when all is there.
@@ -36,6 +38,8 @@ private:
     };
     struct Details {
         QString title, published, duration;
+        int speakers = 0;
+        int copy = 0; // of the file they are from
     };
 
     QString idOf(const ListedVideo &video) const;

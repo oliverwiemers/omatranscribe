@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <algorithm>
 
 namespace {
 
@@ -80,6 +81,76 @@ bool formatOf(const QString &path, TranscriptFormat *format) {
 }
 
 QStringList speakersIn(const QString &markdown) { return listedNames(markdown); }
+
+QList<Voice> voicesIn(const QString &markdown) {
+    constexpr qsizetype telling = 40;
+    static const QRegularExpression time("^\\[[\\d:]+\\] ");
+    QList<Voice> voices;
+    qsizetype end = 0;
+    for (const QString &name : listedNames(markdown, nullptr, &end))
+        voices << Voice{name, 0, {}};
+    if (voices.isEmpty())
+        return voices;
+    Voice *speaking = nullptr;
+    const qsizetype body = markdown.indexOf("\n---\n", end - 1);
+    for (const QString &block : markdown.mid(body + 5).split(kGap)) {
+        QString said = block;
+        Label label;
+        if (block.trimmed().startsWith("## ")) {
+            speaking = nullptr;
+            continue;
+        }
+        if (readLabel(block.startsWith('\n') ? block.mid(1) : block, TranscriptFormat::Markdown, &label)) {
+            const auto voice = std::find_if(voices.begin(), voices.end(), [&](const Voice &each) { return each.name == label.name; });
+            speaking = voice == voices.end() ? nullptr : &*voice;
+            said = label.rest;
+        }
+        if (!speaking)
+            continue;
+        said = said.remove(time).simplified();
+        speaking->talk += said.size();
+        // The first that is long enough to know someone by, or else the longest.
+        if (speaking->sample.size() < telling && said.size() > speaking->sample.size())
+            speaking->sample = said.left(200);
+    }
+    return voices;
+}
+
+int mainVoice(const QList<Voice> &voices) {
+    int most = -1;
+    for (int i = 0; i < voices.size(); ++i)
+        if (most < 0 || voices[i].talk > voices[most].talk)
+            most = i;
+    for (int i = 0; i < voices.size(); ++i)
+        if (i != most && voices[i].talk * 2 > voices[most].talk)
+            return -1;
+    return most;
+}
+
+bool isUnnamed(const QString &name) {
+    static const QRegularExpression numbered("^\\S+ \\d{1,2}$");
+    return numbered.match(name).hasMatch();
+}
+
+QString nameMainVoice(const QStringList &paths, const QString &name, bool *named) {
+    *named = false;
+    QString markdown;
+    if (paths.isEmpty() || !paths.first().endsWith(".md"))
+        return {};
+    if (const QString problem = readText(paths.first(), &markdown); !problem.isEmpty())
+        return problem;
+    const QList<Voice> voices = voicesIn(markdown);
+    const int main = mainVoice(voices);
+    QStringList names;
+    for (const Voice &voice : voices)
+        names << voice.name;
+    // Someone else in there who has the name is a sign that this isn't them.
+    if (main < 0 || !isUnnamed(names[main]) || names.contains(cleanName(name)) || cleanName(name).isEmpty())
+        return {};
+    const QString problem = SpeakerNames(paths, names).rename(main, name);
+    *named = problem.isEmpty();
+    return problem;
+}
 
 QString cleanName(const QString &name) {
     static const QRegularExpression marks("[*:\\[\\]\\\\`\\x{0}-\\x{1f}\\x{7f}]");

@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 24.12.2026. Status: Etappen 1 bis 5 sind fertig.
+Stand: 24.12.2026. Status: Etappen 1 bis 5 sind fertig, dazu die Wünsche aus dem ersten großen Durchgang.
 
 ## Ziel
 
@@ -71,6 +71,8 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 - Ein Fehler bei einem Video hält die übrigen nicht auf. Das Video bleibt angehakt, für einen zweiten Versuch.
 - Die Warteschlange hält an, wenn YouTube sperrt, das Netz fehlt, die Platte voll ist oder fünf Videos hintereinander scheitern.
 - Pausen: Die ersten 20 Videos laufen ohne, danach beginnt höchstens alle 15 s eines (240 pro Stunde, das Limit liegt bei etwa 300).
+- Während des Durchgangs zeigt das Fenster die Position in der Liste, den Anteil und die ungefähre Restzeit. Sie richtet sich nach Anzahl und Länge der übrigen Videos: Jedes zählt mit seiner Länge plus acht Minuten für Nachsehen und Herunterladen, die Geschwindigkeit ergibt sich aus den fertigen. Nachgerechnet an 49 echten Videos: Nach fünf hätte sie 27 Minuten gezeigt, gebraucht wurden 26.
+- Fertige Videos bleiben an ihrem Platz, rücken ans Ende oder werden ausgeblendet. Die Wahl wird gemerkt.
 - Laufende und angekündigte Livestreams sind in der Liste gesperrt. Videos nur für Mitglieder und private Videos lassen sich mit einer Anmeldung anhaken, sind es aber nicht von selbst: Eine Anmeldung ist noch keine Mitgliedschaft. Scheitern sie, zählen sie nicht zu den fünf Fehlern, nach denen die Warteschlange anhält.
 - Ein Link wie `watch?v=…&list=…` meint das Video. Ein Haken macht daraus die ganze Playlist.
 - In der Kommandozeile braucht eine Liste `--items 1-20` oder `--all`, damit niemand versehentlich Tausende Videos lädt. `omatranscribe list` zeigt sie vorher.
@@ -111,6 +113,8 @@ Sprechererkennung: Nemotron 3 Diarization (109 MB), bis zu 8 Sprecher.
 - Zuordnung: Ein Satz gehört einem Sprecher. Mitten im Satz wechselt er nur, wenn beide mindestens fünf Wörter und 1,5 Sekunden lang reden. Damit stimmen Whisper und Parakeet bei 99,0 % der gemeinsamen Wörter überein (Zuordnung pro Wort oder Segment: 96,6 %), und Beiträge aus ein oder zwei verirrten Wörtern verschwinden.
 - Hört das Modell nur eine Stimme, bleibt das Transkript ohne Sprechernamen.
 - Umbenennen und Zusammenführen ändert die fertigen Dateien direkt, ohne Zusatzdatei. So bleiben eigene Änderungen erhalten, und es geht auch später noch mit `omatranscribe speakers`. Gleicher Name heißt zusammengeführt.
+- Bei Listen öffnet "Sprecher" neben jedem fertigen Video mit mehreren Stimmen dasselbe Formular, auch während des Durchgangs. Die Stimmen liest die App aus der Markdown-Datei.
+- Der Name der Hauptstimme lässt sich auf Knopfdruck in alle fertigen Transkripte der Liste übernehmen (`omatranscribe speakers *.md --main NAME`). Hauptstimme ist, wer mindestens doppelt so viel sagt wie jeder andere. Wer schon einen Namen hat, behält ihn. Bei einem Kanal mit einem Gastgeber traf das auf 21 von 23 Transkripten mit mehreren Stimmen zu. Ob es wirklich dieselbe Person ist, prüft die App nicht.
 - Langer Test: 2:10 Stunden Audio mit Parakeet und Sprechererkennung brauchen 76 s und 524 MB Arbeitsspeicher.
 
 Die Engine meldet keinen Fortschritt. Die App teilt das Audio deshalb an leisen Stellen in Stücke von etwa drei Minuten. Die Qualität leidet nicht: Die Abweichung zu Parakeet Ultra ist mit 8,6 % dieselbe wie am Stück.
@@ -170,9 +174,9 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 - transcribe.cpp ist jung (v0.6.0), die Schnittstelle kann sich ändern. Version festschreiben. Ausweichlösung: parakeet.cpp plus whisper.cpp.
 - YouTube ändert regelmäßig etwas, yt-dlp muss aktuell bleiben. Deshalb das Systempaket nutzen und nicht selbst bündeln.
 - Die Sprechererkennung ist die größte Schwachstelle für die Qualität der Transkripte.
-- Nennt YouTube die falsche Sprache, übersetzt Whisper schlecht, statt mitzuschreiben. In der Kommandozeile hilft `--language`, im Fenster lässt sich die Sprache noch nicht wählen.
+- Nennt YouTube die falsche Sprache, übersetzt Whisper schlecht, statt mitzuschreiben. Dann hilft es, die Sprache im Fenster oder mit `--language` selbst zu wählen. Gemerkt wird sie nicht, weil das nächste Video eine andere haben kann.
 - Beginnt eine Aufnahme mitten im Satz, lässt Whisper streckenweise Satzzeichen weg. Den vorherigen Text als Kontext mitzugeben hilft nicht: Es erfindet dann Wörter (16 % statt 8,6 % Abweichung zu Parakeet).
-- Sprecher lassen sich im Fenster nur nach einem einzelnen Video benennen. Bei Listen geht das bisher nur mit `omatranscribe speakers`.
+- Stimmen werden nicht über mehrere Videos hinweg wiedererkannt. Die Übernahme der Hauptstimme ist eine Annahme und kann bei Gastauftritten falsch liegen.
 - Von YouTube erfundene Mixe (`list=RD…`) kann yt-dlp nicht als Liste lesen, dort gibt es nur das einzelne Video.
 - Die Videos einer Liste laufen nacheinander. Während eines transkribiert wird, könnte das nächste schon laden. Das spart bei langen Listen Zeit, macht das Stoppen und die Anzeige aber deutlich komplizierter.
 - YouTube tauscht Cookies in offenen Tabs regelmäßig aus, eine erkannte Anmeldung kann also trotzdem abgelaufen sein.

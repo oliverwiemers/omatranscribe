@@ -9,13 +9,12 @@ Paste the link of a video, a playlist or a channel and get what is said in it as
 ![A channel being worked through, one video after the other](docs/list.png)
 
 - **Transcript, audio, video**, in any combination. A transcript needs the sound, so asking for one ticks the audio too.
-- **Playlists and channels.** Pick the videos from a list, by section, by title or the newest few, and they are done one after the other. They get a folder of their own with an `index.md` that links every transcript, which is what to hand to an agent.
+- **Playlists and channels.** Pick the videos from a list, by section, by title or the newest few, and they are done one after the other. They get a folder of their own with an `index.md` that links every transcript, which is what to hand to an agent. While it runs, the window shows how far the list is and about how long the rest takes, and the finished videos can stay in place, go to the end or be hidden.
 - **Local.** The speech models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) on the GPU over Vulkan, or on the CPU without one: Whisper large-v3-turbo, the most complete, or Parakeet Ultra, twice as fast for 25 European languages.
-- **Who says what.** Up to eight voices are told apart. Name them in the window or from the command line, and give two the same name to make them one. The names go straight into the files, whatever else you changed there.
+- **Who says what.** Up to eight voices are told apart. Name them in the window or from the command line, and give two the same name to make them one. The names go straight into the files, whatever else you changed there. On a channel, the name of its main voice can go into all of its transcripts at once.
 - **Made for language models.** Markdown with the video's details as front matter, its chapters as headings, and one timestamp per turn or paragraph instead of one per line. Plain text and SRT subtitles too, and timestamps can be left out.
 - **Nothing encoded twice.** Audio stays the original Opus, video is AV1 where YouTube has it, up to the resolution you pick, in Matroska. Or pick H.264 and AAC in MP4, which play on any device.
 - **Nothing replaced, nothing done twice.** Files that are already there are used again. A list skips the videos it has, so starting it again goes on where it stopped, or gets what is new on a channel.
-
 - **Your YouTube login, if you want it.** Pick a browser that is signed in, and the app gets what YouTube shows only to you: private lists like "Watch later", members' videos, and those with an age limit.
 
 Local files are still to come; they are in [the plan](docs/plan.md) (in German).
@@ -39,6 +38,7 @@ omatranscribe get "https://www.youtube.com/playlist?list=WL" --items 1-10 --brow
 
 omatranscribe speakers talk.md                      # who is in it
 omatranscribe speakers talk.md talk.srt --name "Speaker 1=Ada" --name "Speaker 3=Ada"
+omatranscribe speakers *.md *.srt --main Ada        # whoever talks most in each
 
 omatranscribe models                                # which are here, and how big
 ```
@@ -47,7 +47,7 @@ None of these need a display. `get` prints the path of each file it saved, or on
 
 A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked.
 
-An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`.
+An agent can read a transcript, work out from what is said who the speakers are, and put their names in with `speakers`. `--main` names whoever says at least twice as much as any other speaker of a transcript, unless they have a name already.
 
 ## YouTube login
 
@@ -68,6 +68,8 @@ The dropdown beside the link lists the browser profiles that are signed in to Yo
 
 A transcript downloads those it needs from [Hugging Face](https://huggingface.co/handy-computer), once, and checks their hashes. Remove them again in the window (Ctrl+M) or with `omatranscribe models remove`.
 
+The language comes from the video's details, or is detected. Where those are wrong, Whisper translates badly instead of writing down what is said, so the language can be chosen beside the model, or with `--language`.
+
 ## Shortcuts
 
 | Key | Action |
@@ -80,6 +82,7 @@ A transcript downloads those it needs from [Hugging Face](https://huggingface.co
 | Ctrl+M | Speech models |
 | Ctrl+F | Filter the list |
 | Ctrl+R | Reload the list |
+| Ctrl+N | Name the speakers of the video chosen in the list |
 | Space | Tick a video in the list |
 | Ctrl+O | Open the transcript, or the overview of a list |
 | Ctrl+Shift+C | Copy the transcript |

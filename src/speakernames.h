@@ -15,6 +15,19 @@ bool formatOf(const QString &path, TranscriptFormat *format);
 // The speakers a Markdown transcript lists.
 QStringList speakersIn(const QString &markdown);
 
+// A voice as a finished transcript has it.
+struct Voice {
+    QString name;
+    qint64 talk = 0; // how much it says, to compare with the others
+    QString sample;  // something it says, to know it by
+};
+// Those a Markdown transcript lists. None when only one voice is heard.
+QList<Voice> voicesIn(const QString &markdown);
+// The one that says at least twice as much as any other, or -1.
+int mainVoice(const QList<Voice> &voices);
+// Whether it still has the name it came with, like "Speaker 1" in any language.
+bool isUnnamed(const QString &name);
+
 // A name as the files can hold it: on one line, without what they mark names with.
 QString cleanName(const QString &name);
 
@@ -44,6 +57,10 @@ private:
     QList<File> m_files;
     QStringList m_defaults, m_base, m_names;
 };
+
+// Names the main voice in one video's transcripts, the Markdown one first. One
+// that has a name already keeps it. named tells whether anything was done.
+QString nameMainVoice(const QStringList &paths, const QString &name, bool *named);
 
 // Reads and replaces a whole text file; both return what went wrong, or nothing.
 QString readText(const QString &path, QString *text);

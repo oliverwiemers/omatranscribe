@@ -39,6 +39,8 @@ public:
     int saved() const { return m_saved; }
     int skipped() const { return m_skipped; }
     int failed() const { return m_failed; }
+    // How long the rest takes, going by the videos so far; -1 before the first.
+    qint64 leftMs() const;
     // Why it ended early.
     QString failure() const { return m_failure; }
 
@@ -78,6 +80,10 @@ private:
     State m_state = Idle;
     int m_position = 0, m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
     Pace m_anyonesPace{20, 15000}, m_accountsPace{0, 10000};
-    QElapsedTimer m_sinceStart;
+    QElapsedTimer m_sinceStart, m_sinceEnd;
+    // What each takes compared to the others; 0 for one that is there.
+    QList<double> m_weights;
+    double m_leftWeight = 0, m_doneWeight = 0, m_doneMs = 0;
+    int m_leftVideos = 0;
     QTimer m_timer;
 };
