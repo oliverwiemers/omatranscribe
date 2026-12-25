@@ -13,9 +13,10 @@ license=('MIT')
 options=('!debug')
 depends=(
   'ffmpeg'
-  'gcc-libs'
   'glibc'
   'hicolor-icon-theme'
+  'libgcc'
+  'libstdc++'
   'python-secretstorage'
   'qt6-base'
   'qt6-declarative'
