@@ -10,10 +10,21 @@ permissions:
 
 jobs:
   test:
-    name: Build and test
-    runs-on: ubuntu-latest
-    # The app ships as an Arch package built against Arch's Qt, so it's tested there.
-    container: archlinux:latest
+    name: Build and test (${{ matrix.arch }})
+    # The app ships as an Arch package built against Arch's Qt, so it's tested
+    # there. Arch has no image for ARM; this one is made from Arch Linux ARM.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: archlinux:latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: menci/archlinuxarm:latest
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
     defaults:
       run:
         shell: bash
