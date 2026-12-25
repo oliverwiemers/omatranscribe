@@ -63,5 +63,5 @@ jobs:
         # The tests just ran; this is about what ends up on a machine.
         run: |
           su tester -c 'bin/package --nocheck'
-          pacman -U --noconfirm build/package/*.pkg.tar.zst
+          pacman -U --noconfirm build/package/*.pkg.tar.*
           su tester -c 'cd && omatranscribe --version && omatranscribe models && omatranscribe skill >/dev/null'
