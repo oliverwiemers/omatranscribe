@@ -175,6 +175,7 @@ Die Antwort als eigener Absatz.
 
 - Das Rezept liegt in `package/PKGBUILD`. Es baut das letzte Release und ist zugleich die Liste der Abhängigkeiten für die Tests auf GitHub.
 - `bin/package` baut stattdessen den letzten Commit.
+- Seit dem 25.12.2026 ist das Repo öffentlich, mit dem Release v0.8.0. Bei Omarchy ist das Paket als [omarchy-pkgs #6683](https://github.com/omacom/omarchy-pkgs/pull/6683) eingereicht. Nach der Aufnahme verfolgt Omarchy neue Releases selbst.
 - transcribe.cpp wird als fertiger Build in `/usr/lib/omatranscribe` mitgeliefert, die Modelle nicht.
 
 ### Browser-Cookies
