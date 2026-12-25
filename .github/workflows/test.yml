@@ -30,7 +30,10 @@ jobs:
         shell: bash
     steps:
       - name: Install git for the checkout
-        run: pacman -Syu --noconfirm --needed git
+        # pacman can't put its own sandbox inside of a container on ARM.
+        run: |
+          sed -i '/^DisableSandbox/d; /^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git
 
       - uses: actions/checkout@v4
 
