@@ -57,7 +57,8 @@ class Job : public QObject {
     Q_OBJECT
 
 public:
-    enum Stage { Idle, LookingUp, Downloading, FetchingModel, Preparing, Transcribing, FindingSpeakers, Done, Failed, Cancelled };
+    // Waiting is where one that was only to load its video stays until goOn().
+    enum Stage { Idle, LookingUp, Downloading, Waiting, FetchingModel, Preparing, Transcribing, FindingSpeakers, Done, Failed, Cancelled };
     Q_ENUM(Stage)
 
     // The programs it runs; tests put their own here.
@@ -71,6 +72,10 @@ public:
     ~Job() override;
 
     void start(const JobOptions &options);
+    // Does what comes before transcribing, which is mostly waiting for the site,
+    // so that another job can transcribe in the meantime.
+    void startAhead(const JobOptions &options);
+    void goOn();
     // Ends in Cancelled once what runs has stopped.
     void cancel();
 
@@ -111,11 +116,13 @@ private:
     // Does the work on a thread, and then goes on here unless it was cancelled.
     void inBackground(std::function<void()> work, std::function<void()> then);
     Transcriber::Progress progressFromThread();
+    void begin(const JobOptions &options);
     void lookUp();
     void lookAtFile();
     void chooseMedia();
     void useOrDownload(const QString &name);
     void download(const QString &name);
+    void loaded();
     void fetchModel();
     void prepare();
     void transcribe();
@@ -145,7 +152,7 @@ private:
     Transcript m_transcript;
     QString m_mediaPath, m_failure;
     QStringList m_transcriptPaths, m_warnings;
-    bool m_reusedMedia = false, m_isCollection = false, m_isStuck = false, m_wantsLogin = false;
+    bool m_ahead = false, m_isCollection = false, m_isStuck = false, m_wantsLogin = false;
 
     std::unique_ptr<QTemporaryDir> m_work;
     Command m_command;

@@ -20,6 +20,7 @@
 
 #include "collection.h"
 #include "job.h"
+#include "library.h"
 #include "localfiles.h"
 #include "modelstore.h"
 #include "queue.h"
@@ -38,6 +39,8 @@ Usage:
                                     audio and video files in a folder
   omatranscribe browsers            Show the browsers that are signed in to YouTube
   omatranscribe speakers FILE...    List or name the speakers in transcripts
+  omatranscribe search WORDS...     Find where something is said, in all transcripts
+  omatranscribe join FOLDER         Put the transcripts of a folder into one file
   omatranscribe models              List, download or remove the speech models
   omatranscribe skill [install]     Print the skill that shows coding agents how to
                                     use this, or install it for them
@@ -105,6 +108,23 @@ Two who get one name become one. Nothing is changed if a name isn't found.
 --main names whoever says at least twice as much as any other speaker of a
 transcript, unless they have a name already, and prints the files it changed.
 It goes by the Markdown file and takes along those beside it with the same name.
+
+Searching:
+  omatranscribe search churn rate
+  omatranscribe search "churn rate" --json
+  omatranscribe search price --in ~/Downloads/Omatranscribe/CHANNEL
+Finds the paragraphs that have all of these words, or a phrase as it is when it is
+in quotes. Words are found from their beginning. Each is one line: the link that
+starts the video there or the path of the transcript, the time, the title and the
+text. It looks through Downloads/Omatranscribe, or --in DIR, and the folders of
+the lists in it. --limit N shows more or fewer than 50.
+
+One file for all, for services that don't take many:
+  omatranscribe join ~/Downloads/Omatranscribe/CHANNEL
+  omatranscribe join ~/Downloads/Omatranscribe/CHANNEL --max-tokens 100000
+Writes "NAME - complete.md" into the folder, or several parts with --max-tokens,
+and prints their paths. Run again, it replaces those. --no-timestamps leaves the
+times out. Agents that can read files are better off with the index.md.
 
 Speech models:
   omatranscribe models download NAME...
@@ -412,14 +432,14 @@ int runJob(const JobOptions &options, bool json) {
 int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool json) {
     EngineTranscriber transcriber;
     ModelStore models;
-    Job job(&transcriber, &models, {});
-    Queue queue(&job);
+    Job first(&transcriber, &models, {}), second(&transcriber, &models, {});
+    Queue queue(&first, &second);
     CollectionReader reader("yt-dlp");
     ProgressLine line;
     QJsonArray results;
     Collection collection;
     bool wantedLogin = false; // one of the videos
-    onInterrupt(&job, [&] {
+    onInterrupt(&queue, [&] {
         if (reader.running())
             reader.stop();
         else
@@ -478,11 +498,11 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         queue.start(options, collection, places);
     };
 
-    QObject::connect(&reader, &CollectionReader::grew, &job, [&] {
+    QObject::connect(&reader, &CollectionReader::grew, &queue, [&] {
         // In a log, one line that it is at it is enough.
         line.show("Reading the list" + (::isatty(STDERR_FILENO) ? QString(": %1").arg(reader.collection().videos.size()) : QString()));
     });
-    QObject::connect(&reader, &CollectionReader::ended, &job, [&] {
+    QObject::connect(&reader, &CollectionReader::ended, &queue, [&] {
         collection = reader.collection();
         if (reader.stopped() || !reader.failure().isEmpty())
             return finish(reader.stopped() ? "Stopped" : reader.failure());
@@ -491,6 +511,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     const auto show = [&] {
         if (!queue.running())
             return;
+        const Job &job = *queue.job();
         const QString title = job.video().title.isEmpty() ? collection.videos.value(queue.place()).title : job.video().title;
         const QString at = QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count());
         if (queue.state() == Queue::Pausing)
@@ -498,15 +519,17 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         else if (job.running())
             line.show(at + (title.isEmpty() ? "" : title + ": ") + stageText(job), job.progress());
     };
-    QObject::connect(&job, &Job::changed, &job, show);
-    QObject::connect(&queue, &Queue::changed, &job, show);
-    QObject::connect(&queue, &Queue::skippedOne, &job, [&](int place, const QStringList &transcripts, const QString &media) {
+    for (const Job *each : {&first, &second})
+        QObject::connect(each, &Job::changed, &queue, show);
+    QObject::connect(&queue, &Queue::changed, &queue, show);
+    QObject::connect(&queue, &Queue::skippedOne, &queue, [&](int place, const QStringList &transcripts, const QString &media) {
         QJsonObject result = entry(place, "present");
         result.insert("transcripts", byEnding(transcripts));
         result.insert("media", orNull(media));
         results << result;
     });
-    QObject::connect(&queue, &Queue::finishedOne, &job, [&](int place) {
+    QObject::connect(&queue, &Queue::finishedOne, &queue, [&](int place) {
+        const Job &job = *queue.job();
         const bool ok = job.stage() == Job::Done;
         QJsonObject result = resultObject(job);
         const QJsonObject listed = entry(place, ok ? "saved" : "failed");
@@ -525,11 +548,11 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
                 if (!path.isEmpty())
                     print(stdout, path + '\n');
     });
-    QObject::connect(&queue, &Queue::ended, &job, [&] {
+    QObject::connect(&queue, &Queue::ended, &queue, [&] {
         finish(queue.state() == Queue::Cancelled ? "Stopped" : queue.failure());
     });
 
-    QMetaObject::invokeMethod(&job, [&] {
+    QMetaObject::invokeMethod(&queue, [&] {
         if (links.size() == 1) {
             const QString url = sourceIn(links.constFirst());
             return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : reader.start(url, options.login, items.most());
@@ -718,6 +741,94 @@ int speakers(const QStringList &arguments) {
     return 0;
 }
 
+int search(const QStringList &arguments) {
+    QCommandLineParser parser;
+    parser.addOptions({{"in", "", "dir", JobOptions::defaultOutputDirectory()}, {"limit", "", "count", "50"}, {"json", ""}});
+    if (!parser.parse(QStringList{"search"} + arguments))
+        return mistake(parser.errorText());
+    QStringList words;
+    // The shell takes the quotes off a phrase, but leaves it in one piece.
+    for (const QString &argument : parser.positionalArguments())
+        words << (argument.contains(' ') && !argument.contains('"') ? '"' + argument + '"' : argument);
+    const SearchTerms terms(words.join(' '));
+    bool number = false;
+    const int limit = parser.value("limit").toInt(&number);
+    if (terms.isEmpty())
+        return mistake("search takes words to look for");
+    if (!number || limit < 1)
+        return mistake("--limit takes a number like 50");
+    const QString folder = QDir(parser.value("in")).absolutePath();
+    if (!QDir(folder).exists())
+        return mistake("there is no folder " + folder);
+
+    const std::atomic<bool> cancel{false};
+    const QList<Found> found = searchTranscripts(folder, terms, cancel);
+    const bool json = parser.isSet("json");
+    QJsonArray results;
+    int shown = 0, all = 0;
+    for (const Found &each : found) {
+        const SavedTranscript &transcript = each.transcript;
+        QJsonArray passages;
+        all += int(each.passages.size());
+        for (const Passage &passage : each.passages) {
+            if (shown == limit)
+                break;
+            ++shown;
+            const QString link = linkAt(transcript.url, passage.timeMs);
+            if (json)
+                passages << QJsonObject{{"seconds", passage.timeMs < 0 ? QJsonValue() : QJsonValue(double(passage.timeMs) / 1000)},
+                                        {"speaker", orNull(passage.speaker)},
+                                        {"text", passage.text},
+                                        {"link", orNull(link)}};
+            else
+                print(stdout, QStringList{link.isEmpty() ? transcript.path : link, passage.timeMs < 0 ? "-" : timestamp(passage.timeMs),
+                                          transcript.title, terms.excerpt(passage.text, 200)}.join('\t') + '\n');
+        }
+        if (!passages.isEmpty())
+            results << QJsonObject{{"title", transcript.title},
+                                   {"channel", orNull(transcript.channel)},
+                                   {"published", orNull(transcript.published)},
+                                   {"url", linkOrNull(transcript.url)},
+                                   {"transcript", transcript.path},
+                                   {"passages", passages}};
+    }
+    if (json)
+        print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"passages", all}, {"shown", shown}, {"transcripts", results}}).toJson()));
+    else if (all == 0)
+        print(stderr, "Nobody says that\n");
+    else if (shown < all)
+        print(stderr, QString("%1 of %2 passages. --limit N shows more\n").arg(shown).arg(all));
+    return 0;
+}
+
+int join(const QStringList &arguments) {
+    QCommandLineParser parser;
+    parser.addOptions({{"max-tokens", "", "count", "0"}, {"no-timestamps", ""}, {"json", ""}});
+    if (!parser.parse(QStringList{"join"} + arguments))
+        return mistake(parser.errorText());
+    bool number = false;
+    const qint64 most = parser.value("max-tokens").toLongLong(&number);
+    if (!number || (parser.isSet("max-tokens") && most < 1000))
+        return mistake("--max-tokens takes a number of at least 1000");
+    const QString folder = QDir(parser.positionalArguments().value(0)).absolutePath();
+    if (parser.positionalArguments().size() != 1 || !QDir(folder).exists())
+        return mistake("join takes one folder");
+    const Compilation compilation(folder, !parser.isSet("no-timestamps"));
+    QStringList paths;
+    const QString problem = compilation.transcripts() == 0 ? QString("there are no transcripts in " + folder) : compilation.write(most, &paths);
+    if (parser.isSet("json"))
+        print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", problem.isEmpty()},
+                                                                  {"error", orNull(problem)},
+                                                                  {"transcripts", compilation.transcripts()},
+                                                                  {"tokens", double(compilation.tokens())},
+                                                                  {"files", QJsonArray::fromStringList(paths)}}).toJson()));
+    else if (problem.isEmpty())
+        print(stdout, paths.join('\n') + '\n');
+    print(stderr, problem.isEmpty() ? QString("%1 transcripts, about %2 tokens\n").arg(compilation.transcripts()).arg(compilation.tokens())
+                                    : "Failed: " + problem + '\n');
+    return problem.isEmpty() ? 0 : 1;
+}
+
 // One copy for every agent that looks in ~/.agents, linked for Claude Code, as
 // Hype does it.
 int skill(const QStringList &arguments) {
@@ -803,7 +914,7 @@ int models(const QStringList &arguments) {
 } // namespace
 
 bool isCommandLine(const QStringList &arguments) {
-    static const QStringList commands{"get", "list", "browsers", "speakers", "models", "skill", "help", "--help", "-h", "--version", "-v"};
+    static const QStringList commands{"get", "list", "browsers", "speakers", "search", "join", "models", "skill", "help", "--help", "-h", "--version", "-v"};
     // An unknown word is a mistake to report, not a window to open.
     return !arguments.isEmpty()
         && (commands.contains(arguments[0]) || (arguments[0] != "open" && sourceIn(arguments[0]).isEmpty()));
@@ -813,8 +924,9 @@ int runCommandLine(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("omatranscribe");
     const QStringList arguments = app.arguments().mid(1);
-    static const QHash<QString, int (*)(const QStringList &)> commands{{"get", get}, {"list", list}, {"browsers", browsers}, {"speakers", speakers}, {"models", models},
-                                                                             {"skill", skill}};
+    static const QHash<QString, int (*)(const QStringList &)> commands{
+        {"get", get},       {"list", list}, {"browsers", browsers}, {"speakers", speakers},
+        {"search", search}, {"join", join}, {"models", models},     {"skill", skill}};
     if (const auto command = commands.value(arguments[0])) {
         if (arguments.contains("--help") || arguments.contains("-h")) {
             print(stdout, kHelp);

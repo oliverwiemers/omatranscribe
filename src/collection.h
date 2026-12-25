@@ -71,6 +71,8 @@ public:
     void start(const QString &url, const Login &login = {}, int most = 0);
     // Files, and what is in the folders among them.
     void startFiles(const QStringList &paths, int most = 0);
+    // Has one that was read before, as if it had just arrived.
+    void restore(const Collection &collection);
     // Keeps what has arrived, and ends.
     void stop();
 

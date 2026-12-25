@@ -26,8 +26,9 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
                      ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omatranscribe/settings.ini"
                      : settingsFile,
                  QSettings::IniFormat),
-      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_queue(&m_job), m_reader(tools.ytDlp, tools.ffprobe),
-      m_loginCheck(tools.ytDlp) {
+      m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_second(transcriber, models, tools),
+      m_queue(&m_job, &m_second), m_reader(tools.ytDlp, tools.ffprobe), m_loginCheck(tools.ytDlp),
+      m_runs(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/unfinished") {
     // How someone likes their files is remembered. What to make of a link isn't:
     // every start offers a transcript.
     m_options.outputDirectory = m_settings.value("outputDirectory", JobOptions::defaultOutputDirectory()).toString();
@@ -45,6 +46,9 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
 
     connect(this, &Backend::optionsChanged, this, &Backend::modelsChanged);
     connect(this, &Backend::optionsChanged, this, &Backend::compareList);
+    m_search.setFolder(m_options.outputDirectory);
+    connect(this, &Backend::optionsChanged, this, [this] { m_search.setFolder(m_options.outputDirectory); });
+    connect(&m_joiner, &Joiner::failed, this, [this](const QString &reason) { emit problem(tr("Saving failed: %1").arg(reason)); });
     connect(m_models, &ModelStore::changed, this, &Backend::modelsChanged);
     connect(m_models, &ModelStore::progressed, this, &Backend::modelProgressChanged);
     connect(m_models, &ModelStore::failed, this, [this](const QString &reason) {
@@ -52,7 +56,11 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
         if (!running())
             emit problem(reason);
     });
-    connect(&m_job, &Job::changed, this, &Backend::jobChanged);
+    for (Job *each : {&m_job, &m_second})
+        connect(each, &Job::changed, this, [this, each] {
+            if (each == &job())
+                emit jobChanged();
+        });
     connect(&m_job, &Job::ended, this, [this] {
         // One of a list; the queue tells about those.
         if (listed())
@@ -83,18 +91,20 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
     connect(&m_queue, &Queue::started, this, [this](int place) { m_list.setState(place, VideoList::Working); });
     connect(&m_queue, &Queue::skippedOne, this, [this](int place) { m_list.setState(place, VideoList::There); });
     connect(&m_queue, &Queue::finishedOne, this, [this](int place) {
-        m_list.setTitle(place, m_job.video().title);
-        if (m_job.stage() == Job::Done) {
-            if (m_job.transcriptPaths().value(0).endsWith(".md"))
-                m_list.setSpeakers(place, int(m_job.speakerNames().size()));
-            m_list.setState(place, VideoList::There, m_job.warnings().join(' '));
+        m_list.setTitle(place, job().video().title);
+        if (job().stage() == Job::Done) {
+            if (job().transcriptPaths().value(0).endsWith(".md"))
+                m_list.setSpeakers(place, int(job().speakerNames().size()));
+            m_list.setState(place, VideoList::There, job().warnings().join(' '));
         } else
-            m_list.setState(place, VideoList::Failed, m_job.failure());
+            m_list.setState(place, VideoList::Failed, job().failure());
     });
     connect(&m_queue, &Queue::ended, this, [this] {
         // The one it was stopped at.
         if (m_queue.state() == Queue::Cancelled && m_list.currentRow() >= 0)
             m_list.setState(m_list.placeOf(m_list.currentRow()), VideoList::Open);
+        m_runs.end(m_queue.state() == Queue::Done);
+        findUnfinished();
         ended();
     });
     if (m_picker) {
@@ -106,6 +116,8 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
         });
         connect(m_picker, &FilePicker::failed, this, &Backend::problem);
     }
+    // The window is there first: this looks at every file of the list.
+    QTimer::singleShot(0, this, &Backend::findUnfinished);
 }
 
 void Backend::setTranscript(bool on) {
@@ -223,7 +235,7 @@ QString Backend::stage() const {
             return "Cancelled";
         }
     }
-    return QString::fromLatin1(QMetaEnum::fromType<Job::Stage>().valueToKey(m_job.stage()));
+    return QString::fromLatin1(QMetaEnum::fromType<Job::Stage>().valueToKey(job().stage()));
 }
 
 QString Backend::title() const {
@@ -232,15 +244,15 @@ QString Backend::title() const {
     if (!m_queue.running())
         return listTitle();
     const ListedVideo video = m_queue.collection().videos.value(m_queue.place());
-    return m_job.running() && !m_job.video().title.isEmpty() ? m_job.video().title
-        : video.title.isEmpty()                               ? video.url
-                                                              : video.title;
+    return job().running() && !job().video().title.isEmpty() ? job().video().title
+        : video.title.isEmpty()                              ? video.url
+                                                             : video.title;
 }
 
 QString Backend::failure() const {
     const bool ofList = listed() && listFailed();
     const QString reason = ofList ? m_reader.failure() : listed() ? m_queue.failure() : m_job.failure();
-    if (reason.isEmpty() || !(ofList ? m_reader.wantsLogin() : m_job.wantsLogin()))
+    if (reason.isEmpty() || !(ofList ? m_reader.wantsLogin() : job().wantsLogin()))
         return reason;
     return reason + (reason.endsWith('.') ? " " : ". ")
         + tr("It may work with a login: choose a browser that is signed in to YouTube.");
@@ -443,8 +455,7 @@ void Backend::start(const QString &link, bool playlist) {
     if (isListed(link, playlist)) {
         if (m_list.ticked() == 0)
             return;
-        m_keepRunning = std::make_unique<QEventLoopLocker>();
-        return m_queue.start(m_options, m_reader.collection(), m_list.tickedPlaces());
+        return startList(m_list.tickedPlaces());
     }
     // Copied files, pasted.
     if (const QStringList lines = link.split('\n', Qt::SkipEmptyParts); lines.size() > 1 && std::all_of(lines.begin(), lines.end(), ::isLocal))
@@ -458,6 +469,70 @@ void Backend::start(const QString &link, bool playlist) {
     JobOptions options = m_options;
     options.url = link;
     m_job.start(options);
+}
+
+void Backend::startList(const QList<int> &places) {
+    Run run{m_listUrl, m_listOnRequest, m_listFiles, m_reader.collection(), places, m_options, m_options.login.browser, QDateTime::currentDateTime()};
+    run.options.login = {};
+    m_runs.begin(run);
+    m_keepRunning = std::make_unique<QEventLoopLocker>();
+    m_queue.start(m_options, m_reader.collection(), places);
+}
+
+void Backend::findUnfinished() {
+    QVariantMap latest;
+    Run run;
+    while (m_runs.newest(&run, &m_unfinishedKey)) {
+        run.options.outputDirectory = SavedFiles::folderFor(run.options.outputDirectory, run.collection);
+        const SavedFiles files(run.options.outputDirectory);
+        const auto done = std::count_if(run.places.begin(), run.places.end(), [&](int place) {
+            return !files.missing(run.options, run.collection.videos[place]).wantsAnything();
+        });
+        // Someone got the rest in another way.
+        if (done == run.places.size() && m_runs.remove(m_unfinishedKey))
+            continue;
+        latest = {{"title", run.files.isEmpty() ? run.collection.title : tr("Chosen files")},
+                  {"done", int(done)},
+                  {"count", int(run.places.size())},
+                  {"files", !run.files.isEmpty() || isLocal(run.url)},
+                  {"login", run.login}};
+        break;
+    }
+    if (latest.isEmpty())
+        m_unfinishedKey.clear();
+    m_unfinished = latest;
+    emit unfinishedChanged();
+}
+
+void Backend::resume() {
+    Run run;
+    if (running() || m_unfinishedKey.isEmpty())
+        return;
+    // Another window may have taken it on by now.
+    if (QString key; !m_runs.newest(&run, &key) || key != m_unfinishedKey)
+        return findUnfinished();
+    clearVoices();
+    forgetList();
+    run.options.login = m_options.login;
+    m_options = run.options;
+    m_listUrl = run.url;
+    m_listFiles = run.files;
+    m_listOnRequest = run.playlist;
+    emit taken(run.files.isEmpty() ? isLocal(run.url) ? shortPath(run.url) : run.url : QString(), run.playlist);
+    m_reader.restore(run.collection);
+    emit optionsChanged();
+    m_list.tick(run.places);
+    // What is done counts as part of it, but not what it takes a login for.
+    QList<int> places;
+    for (const int place : std::as_const(run.places))
+        if (run.collection.videos[place].canGet(bool(m_options.login)))
+            places << place;
+    startList(places);
+}
+
+void Backend::dismissUnfinished() {
+    m_runs.remove(m_unfinishedKey);
+    findUnfinished();
 }
 
 void Backend::forgetList() {

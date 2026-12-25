@@ -72,7 +72,7 @@ QString safe(QString text) {
 
 QString fileId(const QString &id) { return safe(id).left(40); }
 
-QString fileBaseName(const QString &title, const QString &id) {
+QString fileTitle(const QString &title) {
     // File names hold 255 bytes; this leaves room for the id and an ending.
     QString name = safe(title);
     // A leading dot hides a file, and a dash makes it look like an option.
@@ -80,6 +80,10 @@ QString fileBaseName(const QString &title, const QString &id) {
         name.remove(0, 1);
     while (name.toUtf8().size() > 160)
         name.chop(name.back().isLowSurrogate() ? 2 : 1);
-    name = name.trimmed();
+    return name.trimmed();
+}
+
+QString fileBaseName(const QString &title, const QString &id) {
+    const QString name = fileTitle(title);
     return name.isEmpty() ? QString("[%1]").arg(fileId(id)) : QString("%1 [%2]").arg(name, fileId(id));
 }

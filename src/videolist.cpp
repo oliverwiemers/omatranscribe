@@ -40,6 +40,10 @@ int VideoList::ticked() const {
     return int(std::count_if(m_entries.begin(), m_entries.end(), [](const Entry &entry) { return entry.ticked; }));
 }
 
+int VideoList::done() const {
+    return int(std::count_if(m_entries.begin(), m_entries.end(), [](const Entry &entry) { return entry.state == There; }));
+}
+
 QVariantList VideoList::sections() const {
     QList<int> count(m_sections.size()), can(m_sections.size()), ticked(m_sections.size());
     for (const Entry &entry : m_entries) {
@@ -198,6 +202,15 @@ QList<int> VideoList::tickedPlaces() const {
         if (m_entries[place].ticked)
             places << place;
     return places;
+}
+
+void VideoList::tick(const QList<int> &places) {
+    for (Entry &entry : m_entries)
+        entry.ticked = false;
+    for (const int place : places)
+        if (place >= 0 && place < m_entries.size())
+            m_entries[place].ticked = m_entries[place].canTick();
+    refresh();
 }
 
 void VideoList::setState(int place, State state, const QString &note) {

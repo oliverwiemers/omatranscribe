@@ -1,5 +1,6 @@
 #include "job.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -74,6 +75,24 @@ Job::~Job() {
 void Job::start(const JobOptions &options) {
     if (running())
         return;
+    m_ahead = false;
+    begin(options);
+}
+
+void Job::startAhead(const JobOptions &options) {
+    if (running())
+        return;
+    m_ahead = true;
+    begin(options);
+}
+
+void Job::goOn() {
+    m_ahead = false;
+    if (m_stage == Waiting)
+        fetchModel();
+}
+
+void Job::begin(const JobOptions &options) {
     const QString file = localPath(options.url);
     m_options = file.isEmpty() ? options : options.forFile();
     m_options.url = file.isEmpty() ? normalizedUrl(options.url) : file;
@@ -85,7 +104,6 @@ void Job::start(const JobOptions &options) {
     m_mediaPath.clear();
     m_failure.clear();
     m_warnings.clear();
-    m_reusedMedia = false;
     m_isCollection = false;
     m_isStuck = false;
     m_wantsLogin = false;
@@ -117,6 +135,10 @@ void Job::start(const JobOptions &options) {
     // and stopping leaves no trace.
     const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/omatranscribe";
     QDir().mkpath(cache);
+    // One that was cut off, with the machine say, couldn't clear up.
+    for (const QFileInfo &old : QDir(cache).entryInfoList({"work-*"}, QDir::Dirs))
+        if (old.lastModified().daysTo(QDateTime::currentDateTime()) > 7)
+            QDir(old.filePath()).removeRecursively();
     m_work = std::make_unique<QTemporaryDir>(cache + "/work-XXXXXX");
     if (!m_work->isValid())
         return fail(tr("Can't create the folder %1.").arg(cache), true);
@@ -129,6 +151,8 @@ void Job::cancel() {
     m_cancel = true;
     if (m_stage == FetchingModel) {
         m_models->cancel();
+        end(Cancelled);
+    } else if (m_stage == Waiting) {
         end(Cancelled);
     } else {
         // The process or the thread notices, stops, and ends the job.
@@ -239,11 +263,10 @@ void Job::chooseMedia() {
 
 void Job::useOrDownload(const QString &name) {
     m_mediaPath = existingMedia(name);
-    m_reusedMedia = !m_mediaPath.isEmpty();
-    if (m_reusedMedia)
-        fetchModel();
-    else
+    if (m_mediaPath.isEmpty())
         download(name);
+    else
+        loaded();
 }
 
 QStringList Job::downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
@@ -278,12 +301,19 @@ void Job::download(const QString &name) {
         double done = 0, total = 0;
     };
     auto streams = std::make_shared<QHash<QByteArray, Stream>>();
+    // Audio that isn't to stay never gets to the folder, so none is left there
+    // whatever happens in between.
+    JobOptions options = m_options;
+    if (options.discardsAudio()) {
+        options.outputDirectory = m_work->filePath("sound");
+        QDir().mkpath(options.outputDirectory);
+    }
     run(
-        m_tools.ytDlp, downloadArguments(m_options, name, m_work->path(), m_work->filePath("info.json")),
+        m_tools.ytDlp, downloadArguments(options, name, m_work->path(), m_work->filePath("info.json")),
         [this](bool ok, const QByteArray &, const QString &errors) {
             if (!ok || m_mediaPath.isEmpty())
                 return lostLogin(errors) ? void() : failedToLoad(errors);
-            fetchModel();
+            loaded();
         },
         [this, streams](const QByteArray &line) {
             if (line.startsWith("FILE ")) {
@@ -308,9 +338,16 @@ void Job::download(const QString &name) {
         });
 }
 
-void Job::fetchModel() {
+void Job::loaded() {
     if (!m_options.transcript)
-        return end(Done);
+        end(Done);
+    else if (m_ahead)
+        setStage(Waiting);
+    else
+        fetchModel();
+}
+
+void Job::fetchModel() {
     const QStringList missing = m_models->missing(m_options.models());
     if (missing.isEmpty())
         return prepare();
@@ -410,7 +447,6 @@ QStringList Job::speakerNames() const {
 
 void Job::write() {
     if (m_transcript.segments.isEmpty()) {
-        // The sound stays even when it wasn't wanted: it's all there is.
         m_warnings << tr("There is no speech in it, so there is no transcript.");
         return end(Done);
     }
@@ -439,10 +475,6 @@ void Job::write() {
         m_transcriptPaths << path;
     }
 
-    // Only what this job downloaded: an older file was there to stay, and one
-    // of the user's own is never even known by this path.
-    if (m_options.discardsAudio() && !m_mediaPath.isEmpty() && !m_reusedMedia && QFile::remove(m_mediaPath))
-        m_mediaPath.clear();
     end(Done);
 }
 
@@ -487,6 +519,13 @@ void Job::failedToLoad(const QString &errors) {
 
 void Job::end(Stage stage) {
     m_pcm = {};
+    // Audio that wasn't to stay does so all the same when it's all there is.
+    if (m_work && m_mediaPath.startsWith(m_work->path())) {
+        const QString sound = m_mediaPath, kept = QDir(m_options.outputDirectory).filePath(QFileInfo(sound).fileName());
+        m_mediaPath.clear();
+        if (stage != Cancelled && m_transcriptPaths.isEmpty() && QFile::rename(sound, kept))
+            m_mediaPath = kept;
+    }
     m_work.reset();
     setStage(stage);
     emit ended();

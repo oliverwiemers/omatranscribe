@@ -33,6 +33,8 @@ Probe readProbe(const QByteArray &json);
 // The link in what was typed or pasted, or nothing when it isn't one.
 QString normalizedUrl(const QString &text);
 
+// A title that is safe as part of a file name, and leaves room for the rest.
+QString fileTitle(const QString &title);
 // "Title [id]", safe as a file name.
 QString fileBaseName(const QString &title, const QString &id);
 // The id as it is in there.

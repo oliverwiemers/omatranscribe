@@ -15,52 +15,62 @@ namespace {
 
 const QStringList kPictures{"mkv", "mp4", "webm"}, kSounds{"opus", "m4a", "mp3", "ogg", "aac", "flac", "wav"};
 
-// The simple values in the front matter of a transcript, and how many speakers
-// it lists.
-QHash<QString, QString> frontMatter(const QString &path, int *speakers) {
-    QHash<QString, QString> values;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.readLine() != "---\n")
-        return values;
-    *speakers = 0;
+} // namespace
+
+bool readSavedName(const QString &name, SavedName *saved) {
+    static const QRegularExpression pattern("^(?:.* )?\\[([^\\[\\]]+)\\]((?: \\([^()]*\\))*)\\.(\\w+)$"), copy("\\((\\d+)\\)$");
+    const QRegularExpressionMatch match = pattern.match(name);
+    if (!match.hasMatch())
+        return false;
+    const QString marks = match.captured(2);
+    const QRegularExpressionMatch number = copy.match(marks);
+    *saved = {match.captured(1), match.captured(3).toLower(), number.hasMatch() ? number.captured(1).toInt() : 1, marks.contains("(no sound)")};
+    return true;
+}
+
+FrontMatter readFrontMatter(const QString &text) {
+    FrontMatter front;
+    if (!text.startsWith("---\n"))
+        return front;
     QString key;
-    for (int line = 0; line < 100 && !file.atEnd(); ++line) {
-        const QString text = QString::fromUtf8(file.readLine()).trimmed();
-        if (text == "---")
-            return values;
-        if (text.startsWith("- ")) {
-            *speakers += key == "speakers:";
+    for (qsizetype from = 4, to; (to = text.indexOf('\n', from)) >= 0; from = to + 1) {
+        const QString line = text.mid(from, to - from).trimmed();
+        if (line == "---") {
+            front.end = to + 1;
+            return front;
+        }
+        if (line.startsWith("- ")) {
+            front.speakers += key == "speakers:";
             continue;
         }
-        key = text;
-        const QString value = text.section(": ", 1);
+        key = line;
+        const QString value = line.section(": ", 1);
         const QJsonArray parsed = QJsonDocument::fromJson('[' + value.toUtf8() + ']').array();
-        values[text.section(": ", 0, 0)] = parsed.size() == 1 && parsed[0].isString() ? parsed[0].toString() : value;
+        front.values[line.section(": ", 0, 0)] = parsed.size() == 1 && parsed[0].isString() ? parsed[0].toString() : value;
     }
     return {};
 }
 
-} // namespace
-
 SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
-    static const QRegularExpression pattern("^(?:.* )?\\[([^\\[\\]]+)\\]((?: \\([^()]*\\))*)\\.(\\w+)$"), copy("\\((\\d+)\\)$");
     for (const QString &name : QDir(folder).entryList(QDir::Files, QDir::Name)) {
-        const QRegularExpressionMatch match = pattern.match(name);
-        if (!match.hasMatch())
+        SavedName saved;
+        if (!readSavedName(name, &saved))
             continue;
-        const QString id = match.captured(1), marks = match.captured(2);
-        const QRegularExpressionMatch number = copy.match(marks);
-        const File file{name, match.captured(3).toLower(), number.hasMatch() ? number.captured(1).toInt() : 1,
-                        marks.contains("(no sound)")};
-        m_files[id] << file;
-        if (file.ending != "md")
+        const QString id = saved.id;
+        m_files[id] << File{name, saved.ending, saved.copy, saved.silent};
+        QFile file(QDir(folder).filePath(name));
+        if (saved.ending != "md" || !file.open(QIODevice::ReadOnly))
             continue;
-        int speakers = 0;
-        const QHash<QString, QString> values = frontMatter(QDir(folder).filePath(name), &speakers);
+        // There may be thousands, and what counts is at the top of each.
+        QByteArray top = file.read(1 << 12);
+        if (top.startsWith("---\n") && !top.contains("\n---\n"))
+            top += file.read(1 << 16);
+        const FrontMatter front = readFrontMatter(QString::fromUtf8(top));
+        const QHash<QString, QString> &values = front.values;
         if (values.contains("url"))
             m_idsByUrl[values["url"]] = id;
-        if (values.contains("title") && file.copy > m_details.value(id).copy)
-            m_details[id] = {values["title"], values["published"], values["duration"], speakers, file.copy};
+        if (values.contains("title") && saved.copy > m_details.value(id).copy)
+            m_details[id] = {values["title"], values["published"], values["duration"], front.speakers, saved.copy};
     }
 }
 

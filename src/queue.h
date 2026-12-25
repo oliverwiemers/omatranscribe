@@ -16,8 +16,11 @@ class Queue : public QObject {
 public:
     enum State { Idle, Working, Pausing, Done, Failed, Cancelled };
 
-    // The job does the work, and is left with the last video.
-    explicit Queue(Job *job, QObject *parent = nullptr);
+    // The jobs do the work. With a second one, the next video is loaded while
+    // the one before it is transcribed.
+    explicit Queue(Job *job, Job *second = nullptr, QObject *parent = nullptr);
+    // The one at the current video, and at the end the one that had the last.
+    Job *job() const { return m_job; }
 
     // The videos at these places in the collection. They go into a folder of
     // their own inside the options' one if the collection has an id.
@@ -61,17 +64,26 @@ signals:
     void started(int place);
     // It is there already, all that was asked for.
     void skippedOne(int place, const QStringList &transcripts, const QString &media);
-    // The job still holds what came of it.
+    // job() still holds what came of it.
     void finishedOne(int place);
     void ended();
 
 private:
     void next();
+    // How long until the site may be asked for another video.
+    qint64 pauseMs() const;
+    void lookAhead();
     void jobEnded();
+    // Ends like that once neither job is at anything anymore.
+    void stop(State as);
+    void stopped();
     void end(State state);
     void writeIndex();
 
     Job *m_job;
+    Job *m_second;
+    int m_ahead = -1; // the position the second one is at, or -1
+    State m_stopsAs = Idle; // while it is stopping
     JobOptions m_options;
     Collection m_collection;
     QList<int> m_places;
@@ -85,5 +97,5 @@ private:
     QList<double> m_weights;
     double m_leftWeight = 0, m_doneWeight = 0, m_doneMs = 0;
     int m_leftVideos = 0; // to be fetched, unlike files
-    QTimer m_timer;
+    QTimer m_timer, m_aheadTimer;
 };

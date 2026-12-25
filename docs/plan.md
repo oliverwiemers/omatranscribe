@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 24.12.2026. Status: Alle sieben Etappen sind fertig.
+Stand: 25.12.2026. Status: Alle acht Etappen sind fertig.
 
 ## Ziel
 
@@ -173,8 +173,8 @@ Die Antwort als eigener Absatz.
 
 ### Paket
 
-- Das Rezept liegt in `package/PKGBUILD`, anders als bei Omarchys eigenen Apps, deren Rezepte in `omarchy-pkgs` stehen: Dieses Repo ist privat. Es ist zugleich die Liste der Abhängigkeiten für die Tests auf GitHub.
-- `bin/package` baut es aus dem letzten Commit. Das Rezept selbst ist schon das für eine Veröffentlichung, dann fehlen nur ein Release und dessen Prüfsumme.
+- Das Rezept liegt in `package/PKGBUILD`. Es baut das letzte Release und ist zugleich die Liste der Abhängigkeiten für die Tests auf GitHub.
+- `bin/package` baut stattdessen den letzten Commit.
 - transcribe.cpp wird als fertiger Build in `/usr/lib/omatranscribe` mitgeliefert, die Modelle nicht.
 
 ### Browser-Cookies
@@ -202,7 +202,6 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 - Beginnt eine Aufnahme mitten im Satz, lässt Whisper streckenweise Satzzeichen weg. Den vorherigen Text als Kontext mitzugeben hilft nicht: Es erfindet dann Wörter (16 % statt 8,6 % Abweichung zu Parakeet).
 - Stimmen werden nicht über mehrere Videos hinweg wiedererkannt. Die Übernahme der Hauptstimme ist eine Annahme und kann bei Gastauftritten falsch liegen.
 - Von YouTube erfundene Mixe (`list=RD…`) kann yt-dlp nicht als Liste lesen, dort gibt es nur das einzelne Video.
-- Die Videos einer Liste laufen nacheinander. Während eines transkribiert wird, könnte das nächste schon laden. Das spart bei langen Listen Zeit, macht das Stoppen und die Anzeige aber deutlich komplizierter.
 - YouTube tauscht Cookies in offenen Tabs regelmäßig aus, eine erkannte Anmeldung kann also trotzdem abgelaufen sein.
 
 ## Etappen
@@ -214,6 +213,16 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 5. **Cookies:** erledigt am 24.12.2026. Dropdown mit den angemeldeten Browsern, Prüfung der Anmeldung, eigene Pausen, `--browser` und `omatranscribe browsers`. "Später ansehen", die Abos und ein altersbeschränktes Video funktionieren damit. `python-secretstorage` wird Paketabhängigkeit.
 6. **Feinschliff:** erledigt am 24.12.2026. Gesamtfortschritt, Sortierung, Sprachwahl und Sprecher in Listen, lesbare Farben in allen Themes, Skill für Agenten (`omatranscribe skill install`) und ein pacman-Paket (`bin/package`).
 7. **Lokale Dateien:** erledigt am 24.12.2026. Eigene Audio- und Videodateien und ganze Ordner, per Dateiauswahl, Hineinziehen, Einfügen und Kommandozeile.
+
+8. **Große Sammlungen:** erledigt am 25.12.2026. Angefangene Listen nach einem Neustart fortsetzen, das nächste Video schon laden, alle Transkripte durchsuchen, ein ganzer Kanal in einer Datei.
+
+### Etappe 8 im Einzelnen
+
+- **Fortsetzen:** Jede gestartete Liste wird mit ihren Einstellungen in `~/.local/state/omatranscribe/unfinished` festgehalten, bis sie durch ist. Beim nächsten Öffnen bietet die App sie an. Welche Videos fertig sind, sagt weiterhin der Ordner. Die YouTube-Anmeldung wird nicht gespeichert, nur der Name des Browsers als Hinweis.
+- **Vorausladen:** Gemessen an einem echten Kanal dauert das Laden 11 bis 16 s und das Transkribieren 14 bis 59 s je Video. Lädt das nächste währenddessen schon, spart das rund 30 %. Mehr als eines im Voraus bringt nichts, weil das Transkribieren länger dauert. Die Pausen für YouTube gelten unverändert.
+- **Audio, das nicht bleiben soll,** landet nicht mehr im Zielordner, sondern im Cache. Vorher blieb es liegen, wenn der Rechner mitten im Transkribieren ausging.
+- **Suche:** Sie liest die Dateien bei jeder Suche neu, ohne Index. Bei 241 Transkripten mit zusammen etwa 160 Stunden dauert das 0,15 s.
+- **Eine Datei:** Für KI-Dienste, die nur wenige Dateien annehmen. 241 Transkripte sind etwa 3,4 Millionen Tokens, das passt in kein Modell auf einmal. Die App nennt deshalb die Größe vorher und teilt auf Wunsch auf. Für Agenten auf demselben Rechner bleibt der Ordner mit `index.md` der bessere Weg.
 
 ## Entscheidungen (22.12.2026)
 

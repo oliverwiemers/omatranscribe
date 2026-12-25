@@ -7,18 +7,34 @@
 #include "localfiles.h"
 #include "speakernames.h"
 
-Queue::Queue(Job *job, QObject *parent) : QObject(parent), m_job(job) {
+Queue::Queue(Job *job, Job *second, QObject *parent) : QObject(parent), m_job(job), m_second(second) {
     m_timer.setSingleShot(true);
+    m_aheadTimer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, &Queue::next);
-    connect(m_job, &Job::ended, this, [this] {
-        if (m_state == Working)
-            jobEnded();
-    });
+    connect(&m_aheadTimer, &QTimer::timeout, this, &Queue::lookAhead);
+    for (Job *each : {job, second}) {
+        if (!each)
+            continue;
+        connect(each, &Job::ended, this, [this, each] {
+            if (m_stopsAs != Idle)
+                stopped();
+            // One that failed ahead of its time waits for its turn to say so.
+            else if (m_state == Working && each == m_job)
+                jobEnded();
+        });
+        connect(each, &Job::changed, this, [this, each] {
+            if (each == m_job && m_state == Working && m_ahead < 0 && m_job->stage() >= Job::Preparing && m_job->running()
+                && !m_aheadTimer.isActive())
+                lookAhead();
+        });
+    }
 }
 
 void Queue::start(const JobOptions &options, const Collection &collection, const QList<int> &places) {
-    if (running() || m_job->running())
+    if (running() || m_job->running() || (m_second && m_second->running()))
         return;
+    m_stopsAs = Idle;
+    m_ahead = -1;
     m_options = options;
     if (m_options.outputDirectory.isEmpty())
         m_options.outputDirectory = JobOptions::defaultOutputDirectory();
@@ -35,11 +51,16 @@ void Queue::start(const JobOptions &options, const Collection &collection, const
     m_leftVideos = 0;
     for (const int each : places) {
         // A video takes time to be looked up and fetched, and then by its
-        // length: the first is about as much as eight minutes of talk. A file
-        // is here already.
+        // length: the first is about as much as eight minutes of talk. Where
+        // the next one is loaded meanwhile, the longer of the two counts. A
+        // file is here already.
         const ListedVideo &video = collection.videos[each];
         const bool file = isLocal(video.url);
-        const double weight = m_there->missing(m_options, video).wantsAnything() ? (file ? 1 : 8) * 60000 + double(video.durationMs) : 0;
+        const double loading = 8 * 60000, talk = double(video.durationMs);
+        const double weight = !m_there->missing(m_options, video).wantsAnything() ? 0
+            : file                                                               ? 60000 + talk
+            : m_second && m_options.transcript                                   ? std::max(loading, 60000 + talk)
+                                                                                 : loading + talk;
         m_weights << weight;
         m_leftWeight += weight;
         m_leftVideos += weight > 0 && !file;
@@ -56,16 +77,29 @@ qint64 Queue::leftMs() const {
     const double work = m_leftWeight * m_doneMs / m_doneWeight - double(m_sinceEnd.elapsed());
     // Short ones have to wait for each other.
     const Pace &pace = m_options.login ? m_accountsPace : m_anyonesPace;
-    const int toWait = m_leftVideos - m_job->running() - std::max(0, pace.free - m_lookedUp);
+    const int toWait = m_leftVideos - m_job->running() - (m_ahead >= 0) - std::max(0, pace.free - m_lookedUp);
     const double waiting = toWait > 0 ? double(toWait) * pace.spacingMs - double(m_sinceStart.elapsed()) : 0;
     return qint64(std::max({0.0, work, waiting}));
 }
 
-void Queue::cancel() {
-    if (m_state == Pausing || (m_state == Working && !m_job->running()))
-        end(Cancelled);
-    else if (m_state == Working)
-        m_job->cancel();
+void Queue::cancel() { stop(Cancelled); }
+
+void Queue::stop(State as) {
+    if (!running() || m_stopsAs != Idle)
+        return;
+    m_stopsAs = as;
+    m_timer.stop();
+    m_aheadTimer.stop();
+    // Either may end at once, or once what it runs has stopped.
+    m_job->cancel();
+    if (m_second)
+        m_second->cancel();
+    stopped();
+}
+
+void Queue::stopped() {
+    if (running() && !m_job->running() && !(m_second && m_second->running()))
+        end(m_stopsAs);
 }
 
 void Queue::reset() {
@@ -79,8 +113,38 @@ void Queue::reset() {
     m_position = m_saved = m_skipped = m_failed = 0;
 }
 
-void Queue::next() {
+qint64 Queue::pauseMs() const {
     const Pace &pace = m_options.login ? m_accountsPace : m_anyonesPace;
+    if (m_lookedUp < pace.free || !m_sinceStart.isValid())
+        return 0;
+    return std::max<qint64>(0, pace.spacingMs - m_sinceStart.elapsed());
+}
+
+// While one is transcribed, the site has nothing to do for us. Files of one's
+// own are here already.
+void Queue::lookAhead() {
+    if (!m_second || m_second->running() || m_ahead >= 0 || m_state != Working || m_stopsAs != Idle)
+        return;
+    for (int position = m_position + 1; position < m_places.size(); ++position) {
+        const ListedVideo &video = m_collection.videos[m_places[position]];
+        JobOptions options = m_there->missing(m_options, video);
+        if (!options.wantsAnything())
+            continue;
+        if (isLocal(video.url))
+            return;
+        if (const qint64 pause = pauseMs(); pause > 0)
+            return m_aheadTimer.start(int(pause));
+        ++m_lookedUp;
+        m_sinceStart.start();
+        m_ahead = position;
+        options.url = video.url;
+        m_second->startAhead(options);
+        return;
+    }
+}
+
+void Queue::next() {
+    m_aheadTimer.stop();
     for (; m_position < m_places.size(); ++m_position) {
         const ListedVideo &video = m_collection.videos[place()];
         JobOptions options = m_there->missing(m_options, video);
@@ -89,11 +153,23 @@ void Queue::next() {
             emit skippedOne(place(), m_there->transcripts(video), m_there->media(video));
             continue;
         }
+        if (m_ahead == m_position) {
+            std::swap(m_job, m_second);
+            m_ahead = -1;
+            m_state = Working;
+            emit started(place());
+            m_job->goOn();
+            emit changed();
+            // It may have failed already.
+            if (!m_job->running())
+                jobEnded();
+            return;
+        }
         const bool file = isLocal(video.url);
-        if (!file && m_lookedUp >= pace.free && m_sinceStart.isValid() && m_sinceStart.elapsed() < pace.spacingMs) {
+        if (const qint64 pause = file ? 0 : pauseMs(); pause > 0) {
             m_state = Pausing;
             emit changed();
-            m_timer.start(int(pace.spacingMs - m_sinceStart.elapsed()));
+            m_timer.start(int(pause));
             return;
         }
         if (!file) {
@@ -111,8 +187,6 @@ void Queue::next() {
 }
 
 void Queue::jobEnded() {
-    if (m_job->stage() == Job::Cancelled)
-        return end(Cancelled);
     const bool ok = m_job->stage() == Job::Done;
     ++(ok ? m_saved : m_failed);
     const ListedVideo &video = m_collection.videos[place()];
@@ -131,13 +205,13 @@ void Queue::jobEnded() {
     emit finishedOne(place());
     if (!ok && m_job->isStuck()) {
         m_failure = m_job->failure();
-        return end(Failed);
+        return stop(Failed);
     }
     // Something is wrong that isn't about one video; a thousand more tries
     // would only annoy the site.
     if (m_failedInARow == 5 && m_position + 1 < m_places.size()) {
         m_failure = tr("Five videos in a row didn't work, the last one because: %1").arg(m_job->failure());
-        return end(Failed);
+        return stop(Failed);
     }
     ++m_position;
     // Not from in here: the job is still telling others that it ended.

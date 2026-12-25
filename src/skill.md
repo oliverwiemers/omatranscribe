@@ -48,6 +48,22 @@ omatranscribe get URL --items 1-20 --discard-audio --json
 - The same command run again gets only what is missing. `status` tells of each video
   whether it was `saved`, `present`, `failed` or is `unavailable`.
 
+## Finding what was said
+
+```bash
+omatranscribe search churn rate --json
+omatranscribe search "churn rate" --in ~/Downloads/Omatranscribe/CHANNEL
+```
+
+- Finds the paragraphs that have all of these words, or a phrase in quotes, in every
+  transcript there is. Words are found from their beginning, in one language: try
+  synonyms and the language that is spoken before you say that nobody mentions it.
+- Each comes with the time, the speaker, and a `link` that starts the video there.
+- For a question about a whole channel, read its `index.md`, search, and then read the
+  transcripts that matter in full. Don't load them all.
+- `omatranscribe join FOLDER --max-tokens 100000` puts a folder into one file or several
+  of that size. That is for a person who uploads them somewhere, not for you to read.
+
 ## Files
 
 ```bash

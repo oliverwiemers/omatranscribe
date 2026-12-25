@@ -9,9 +9,12 @@
 
 #include "collection.h"
 #include "job.h"
+#include "joiner.h"
 #include "localfiles.h"
 #include "queue.h"
 #include "speakernames.h"
+#include "transcriptsearch.h"
+#include "unfinished.h"
 #include "videolist.h"
 
 class FilePicker;
@@ -67,6 +70,12 @@ class Backend : public QObject {
     // How the list is getting on, as { position, count, saved, skipped, failed, left, index };
     // the count is 0 before it was started, and left, in milliseconds, is -1 while unknown.
     Q_PROPERTY(QVariantMap listProgress READ listProgress NOTIFY jobChanged)
+    // The latest list that didn't get to its end, as { title, done, count,
+    // files, login }; empty when there is none. files tells that it is of one's
+    // own, and login names the browser it used, which isn't chosen by itself.
+    Q_PROPERTY(QVariantMap unfinished READ unfinished NOTIFY unfinishedChanged)
+    Q_PROPERTY(TranscriptSearch *search READ search CONSTANT)
+    Q_PROPERTY(Joiner *joiner READ joiner CONSTANT)
     // The voices in the transcript, as { name, share, sample }; for one of a list
     // after showVoices().
     Q_PROPERTY(QVariantList voices READ voices NOTIFY voicesChanged)
@@ -122,9 +131,9 @@ public:
     // Not remembered: an account shouldn't be put to use unasked.
     void setLogin(const QString &key);
 
-    bool running() const { return m_job.running() || m_queue.running() || m_reader.running(); }
+    bool running() const { return m_job.running() || m_second.running() || m_queue.running() || m_reader.running(); }
     QString stage() const;
-    double progress() const { return m_queue.state() == Queue::Pausing ? -1 : m_job.progress(); }
+    double progress() const { return m_queue.state() == Queue::Pausing ? -1 : job().progress(); }
     QString title() const;
     QString failure() const;
     // These are about a single video; a list has its folder instead.
@@ -137,6 +146,9 @@ public:
     QString listTitle() const { return m_listFiles.isEmpty() ? m_reader.collection().title : tr("Chosen files"); }
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;
+    QVariantMap unfinished() const { return m_unfinished; }
+    TranscriptSearch *search() { return &m_search; }
+    Joiner *joiner() { return &m_joiner; }
     QVariantList voices() const;
     QString voicesTitle() const { return m_list.titleAt(m_voicesPlace); }
     QString mainName() const;
@@ -160,6 +172,10 @@ public:
     // into the link field, and of several files there is a list at once.
     Q_INVOKABLE void take(const QStringList &sources);
     Q_INVOKABLE void chooseFiles();
+    // Goes on with the unfinished list, with the choices it was started with, or
+    // forgets about it. What is saved stays either way.
+    Q_INVOKABLE void resume();
+    Q_INVOKABLE void dismissUnfinished();
     // Reads the list again, to see what is new.
     Q_INVOKABLE void reload();
     Q_INVOKABLE void cancel();
@@ -184,11 +200,13 @@ public:
     Q_INVOKABLE static QString shortPath(const QString &path) { return ::shortPath(path); }
 
 signals:
-    // This is to go into the link field.
-    void taken(const QString &link);
+    // This is to go into the link field. With playlist it is all of the one the
+    // video is in that is meant.
+    void taken(const QString &link, bool playlist = false);
     void optionsChanged();
     void jobChanged();
     void listChanged();
+    void unfinishedChanged();
     void voicesChanged();
     void modelsChanged();
     void modelProgressChanged();
@@ -200,10 +218,14 @@ signals:
     void problem(const QString &message);
 
 private:
+    // The one that is at it, or was last.
+    const Job &job() const { return listed() ? *m_queue.job() : m_job; }
     // Reading the list is the last thing that happened, and it went wrong. There
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url, const QStringList &files = {});
+    void startList(const QList<int> &places);
+    void findUnfinished();
     // Makes room for another link or list.
     void forgetList();
     void clearVoices();
@@ -220,7 +242,7 @@ private:
     ModelStore *m_models;
     FilePicker *m_picker;
     JobOptions m_options;
-    Job m_job;
+    Job m_job, m_second;
     Queue m_queue;
     CollectionReader m_reader;
     LoginCheck m_loginCheck;
@@ -231,6 +253,11 @@ private:
     QStringList m_listFiles; // chosen, instead of an url
     // The list is for a link that led to a single video too.
     bool m_listOnRequest = false;
+    UnfinishedRuns m_runs;
+    QString m_unfinishedKey;
+    QVariantMap m_unfinished;
+    TranscriptSearch m_search;
+    Joiner m_joiner;
     SpeakerNames m_names;
     QList<Voice> m_voices;
     int m_voicesPlace = -1; // in the list

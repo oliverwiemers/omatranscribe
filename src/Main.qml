@@ -39,6 +39,9 @@ ApplicationWindow {
     function start() {
         if (startButton.enabled && !backend.running)
             backend.start(urlField.text, playlistBox.visible && playlistBox.checked)
+        // With no link there is only one thing to go on with.
+        else if (unfinished.visible && urlField.text.trim() === "")
+            backend.resume()
     }
     function stop() {
         // A list that is long enough already is there to use.
@@ -158,7 +161,14 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+O"; onActivated: backend.openTranscript() }
     Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openFolder() }
     Shortcut { sequence: "Ctrl+Shift+C"; onActivated: backend.copyTranscript() }
-    Shortcut { sequence: "Escape"; enabled: backend.running && !stopDialog.visible; onActivated: win.stop() }
+    Shortcut {
+        sequence: "Escape"
+        // It closes what is open first.
+        enabled: backend.running && ![stopDialog, searchDialog, joinDialog, voicesDialog, modelsDialog, help].some(each => each.visible)
+        onActivated: win.stop()
+    }
+    Shortcut { sequence: "Ctrl+Shift+F"; onActivated: searchDialog.opened ? searchDialog.close() : searchDialog.open() }
+    Shortcut { sequence: "Ctrl+J"; enabled: joinButton.visible; onActivated: joinDialog.opened ? joinDialog.close() : joinDialog.open() }
     Shortcut { sequence: "Ctrl+R"; enabled: win.listShown && !backend.running; onActivated: backend.reload() }
     Shortcut { sequence: "Ctrl+F"; enabled: win.listShown; onActivated: filterField.forceActiveFocus() }
     Shortcut { sequence: "Ctrl+N"; enabled: win.listShown; onActivated: videos.nameSpeakers() }
@@ -179,8 +189,9 @@ ApplicationWindow {
     Timer { id: noticeTimer; interval: 4000; onTriggered: win.notice = "" }
     Connections {
         target: backend
-        function onTaken(link) {
+        function onTaken(link, playlist) {
             urlField.text = link
+            playlistBox.checked = playlist
             urlField.forceActiveFocus()
         }
         function onCopied() { win.notice = qsTr("Copied"); noticeTimer.restart() }
@@ -219,6 +230,19 @@ ApplicationWindow {
         topInset: 0
         bottomInset: 0
         Material.roundedScale: theme.radius
+        // Material's own is a text field, which cuts a long text off.
+        contentItem: Label {
+            leftPadding: choice.mirrored ? 0 : 16
+            rightPadding: choice.mirrored ? 16 : 0
+            text: choice.displayText
+            textFormat: Text.PlainText
+            font: choice.font
+            color: choice.enabled ? theme.foreground : theme.quietText
+            opacity: choice.enabled ? 1 : 0.6
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignLeft
+            verticalAlignment: Text.AlignVCenter
+        }
         background: Rectangle {
             color: "transparent"
             border.color: choice.activeFocus ? theme.accent : theme.colors.selection || theme.foreground
@@ -311,6 +335,73 @@ ApplicationWindow {
             width: Math.min(600, win.width - 64)
             spacing: 12
 
+            // A list that was cut off, by a shutdown say.
+            Rectangle {
+                id: unfinished
+                objectName: "unfinished"
+                readonly property var details: backend.unfinished
+                Layout.fillWidth: true
+                Layout.bottomMargin: 8
+                Layout.preferredHeight: unfinishedColumn.implicitHeight + 32
+                visible: details.count > 0 && !backend.running && !win.listShown
+                color: theme.colors.lighter_background || theme.background
+                radius: theme.radius
+
+                ColumnLayout {
+                    id: unfinishedColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 20
+                    anchors.rightMargin: 8
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Label {
+                                Layout.fillWidth: true
+                                text: unfinished.details.title || ""
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignLeft
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                objectName: "unfinishedText"
+                                Layout.fillWidth: true
+                                text: unfinished.visible ? (unfinished.details.files ? qsTr("Not finished: %1 of %2 files are done") : qsTr("Not finished: %1 of %2 videos are done"))
+                                                           .arg(win.number(unfinished.details.done)).arg(win.number(unfinished.details.count)) : ""
+                                color: theme.quietText
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                        PlainButton {
+                            objectName: "resumeButton"
+                            text: qsTr("Continue")
+                            onClicked: backend.resume()
+                        }
+                        PlainButton {
+                            objectName: "dismissButton"
+                            text: qsTr("Dismiss")
+                            Material.foreground: theme.quietText
+                            onClicked: backend.dismissUnfinished()
+                        }
+                    }
+                    Label {
+                        objectName: "unfinishedLogin"
+                        Layout.fillWidth: true
+                        Layout.rightMargin: 12
+                        visible: (unfinished.details.login || "") !== "" && backend.login === ""
+                        text: qsTr("It used the YouTube login from %1. If the videos need it, choose it again first.").arg(unfinished.details.login || "")
+                        color: theme.quietText
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
@@ -332,7 +423,7 @@ ApplicationWindow {
                 Choice {
                     id: loginChoice
                     objectName: "loginChoice"
-                    Layout.preferredWidth: 180
+                    Layout.preferredWidth: 200
                     Layout.preferredHeight: urlField.height
                     visible: !win.working && !win.local
                     enabled: !backend.running
@@ -447,7 +538,7 @@ ApplicationWindow {
                 Choice {
                     objectName: "modelChoice"
                     Layout.fillWidth: true
-                    Layout.preferredWidth: 170
+                    Layout.preferredWidth: 150
                     readonly property list<string> keys: ["whisper", "parakeet"]
                     model: [...keys.map(key => win.modelName(key) + " · " + win.modelNote(key)), qsTr("Manage the models…")]
                     displayText: win.modelName(backend.model)
@@ -466,7 +557,7 @@ ApplicationWindow {
                 Choice {
                     objectName: "languageChoice"
                     Layout.fillWidth: true
-                    Layout.preferredWidth: 170
+                    Layout.preferredWidth: 190
                     // Those the model knows; the first few letters lead to one.
                     readonly property var languages: backend.languages(backend.model, translator.language)
                     readonly property int chosen: languages.findIndex(language => language.code === backend.language) + 1
@@ -787,6 +878,13 @@ ApplicationWindow {
                             color: theme.quietText
                         }
                         PlainButton {
+                            id: joinButton
+                            objectName: "joinButton"
+                            text: qsTr("One file…")
+                            visible: backend.list.done > 0 && win.transcript
+                            onClicked: joinDialog.open()
+                        }
+                        PlainButton {
                             objectName: "reloadButton"
                             text: qsTr("Reload")
                             visible: !backend.running
@@ -1038,12 +1136,20 @@ ApplicationWindow {
 
             Item { Layout.fillHeight: true; visible: !win.listShown }
 
-            Label {
+            RowLayout {
                 Layout.fillWidth: true
-                text: qsTr("F1 shows the shortcuts")
-                color: theme.quietText
-                font.pixelSize: 12
-                horizontalAlignment: Text.AlignHCenter
+                PlainButton {
+                    objectName: "searchButton"
+                    Layout.leftMargin: -12
+                    text: qsTr("Search transcripts")
+                    onClicked: searchDialog.open()
+                }
+                Item { Layout.fillWidth: true }
+                Label {
+                    text: qsTr("F1 shows the shortcuts")
+                    color: theme.quietText
+                    font.pixelSize: 12
+                }
             }
         }
     }
@@ -1096,7 +1202,7 @@ ApplicationWindow {
         width: Math.min(notice.implicitWidth + 32, parent.width - 32)
         height: notice.implicitHeight + 20
         // The dialog has it too.
-        visible: win.notice !== "" && !voicesDialog.visible
+        visible: win.notice !== "" && !voicesDialog.visible && !joinDialog.visible
         color: theme.colors.lighter_background || theme.background
         border.color: theme.accent
         radius: Math.min(8, theme.radius)
@@ -1180,6 +1286,302 @@ ApplicationWindow {
                             win.leaving = true
                             win.close()
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Where something is said, in every transcript there is.
+    Dialog {
+        id: searchDialog
+        objectName: "searchDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(760, win.width - 32)
+        height: win.height - 48
+        modal: true
+        Overlay.modal: Rectangle { color: "#99000000" }
+        padding: 24
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        onOpened: {
+            backend.search.refresh()
+            searchField.forceActiveFocus()
+            searchField.selectAll()
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            TextField {
+                id: searchField
+                objectName: "searchField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Search transcripts")
+                selectByMouse: true
+                text: backend.search.text
+                onTextEdited: backend.search.text = text
+                onAccepted: if (results.count > 0) results.forceActiveFocus()
+                Keys.onDownPressed: if (results.count > 0) results.forceActiveFocus()
+            }
+            Label {
+                objectName: "searchStatus"
+                Layout.fillWidth: true
+                text: backend.search.text.trim().length < 2 ? qsTr("Finds the paragraphs that have all of these words, or a phrase in quotes.")
+                      : backend.search.busy ? qsTr("Searching")
+                      : backend.search.passages === 0 ? qsTr("Nobody says that.")
+                      : qsTr("%Ln passages", "", backend.search.passages) + " · " + qsTr("%Ln transcripts", "", backend.search.transcripts)
+                        + (backend.search.passages > results.count ? " · " + qsTr("The first %1").arg(win.number(results.count)) : "")
+                color: theme.quietText
+                wrapMode: Text.Wrap
+            }
+            ListView {
+                id: results
+                objectName: "results"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.leftMargin: -8
+                Layout.rightMargin: -8
+                clip: true
+                model: backend.search
+                boundsBehavior: Flickable.StopAtBounds
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                ScrollBar.vertical: ScrollBar {}
+                Keys.onReturnPressed: backend.search.open(currentIndex)
+                Keys.onUpPressed: event => {
+                    if (currentIndex > 0)
+                        event.accepted = false
+                    else
+                        searchField.forceActiveFocus()
+                }
+
+                delegate: Item {
+                    id: result
+                    required property int index
+                    required property string title
+                    required property string published
+                    required property string time
+                    required property string speaker
+                    required property string passage
+                    required property bool playable
+
+                    objectName: "result" + index
+                    width: ListView.view.width
+                    height: resultColumn.implicitHeight
+
+                    ColumnLayout {
+                        id: resultColumn
+                        width: parent.width
+                        spacing: 0
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.topMargin: result.index > 0 ? 16 : 0
+                            Layout.bottomMargin: 4
+                            Layout.leftMargin: 8
+                            Layout.rightMargin: 14
+                            visible: result.title !== ""
+                            spacing: 12
+                            Label {
+                                Layout.fillWidth: true
+                                text: result.title
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignLeft
+                                font.bold: true
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                visible: text !== ""
+                                text: result.published
+                                color: theme.quietText
+                                font.pixelSize: 12
+                            }
+                            Label {
+                                objectName: "transcriptOf" + result.index
+                                // Where the passages lead there themselves, it needs no other way.
+                                visible: result.playable
+                                text: qsTr("Transcript")
+                                color: theme.accentText
+                                Accessible.role: Accessible.Button
+                                Accessible.onPressAction: backend.search.openTranscript(result.index)
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -8
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.search.openTranscript(result.index)
+                                }
+                            }
+                        }
+                        Rectangle {
+                            objectName: "passage" + result.index
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: passageRow.implicitHeight + 12
+                            radius: Math.min(4, theme.radius)
+                            color: passageArea.containsMouse ? theme.colors.lighter_background || theme.background : "transparent"
+                            border.width: results.activeFocus && results.currentIndex === result.index ? 1 : 0
+                            border.color: theme.accent
+                            Accessible.role: Accessible.Button
+                            Accessible.name: result.time
+                            Accessible.onPressAction: backend.search.open(result.index)
+
+                            MouseArea {
+                                id: passageArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    results.currentIndex = result.index
+                                    backend.search.open(result.index)
+                                }
+                            }
+                            RowLayout {
+                                id: passageRow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 14
+                                spacing: 12
+                                Label {
+                                    Layout.alignment: Qt.AlignTop
+                                    Layout.preferredWidth: 64
+                                    visible: text !== ""
+                                    text: result.time
+                                    color: theme.accentText
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: text !== ""
+                                        text: result.speaker
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignLeft
+                                        color: theme.quietText
+                                        font.pixelSize: 12
+                                        elide: Text.ElideRight
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: result.passage
+                                        textFormat: Text.StyledText
+                                        horizontalAlignment: Text.AlignLeft
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    visible: results.count > 0
+                    text: qsTr("A click opens the video at that point.")
+                    color: theme.quietText
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
+                Item { Layout.fillWidth: true; visible: results.count === 0 }
+                PlainButton {
+                    text: qsTr("Close")
+                    onClicked: searchDialog.close()
+                }
+            }
+        }
+    }
+
+    // All of a list's transcripts in as few files as a service takes.
+    Dialog {
+        id: joinDialog
+        objectName: "joinDialog"
+        readonly property bool saved: backend.joiner.saved.length > 0
+        function measure() { backend.joiner.measure(backend.listFolder, joinTimestamps.checked) }
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, win.width - 32)
+        modal: true
+        Overlay.modal: Rectangle { color: "#99000000" }
+        padding: 24
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        onAboutToShow: measure()
+
+        contentItem: ColumnLayout {
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label { text: qsTr("All in one file"); font.pixelSize: 18 }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("For AI services that don't take many files. An agent on this machine is better off with the folder and its overview.")
+                color: theme.quietText
+                wrapMode: Text.Wrap
+            }
+            Choice {
+                id: joinChoice
+                objectName: "joinChoice"
+                Layout.fillWidth: true
+                enabled: !backend.joiner.busy && !joinDialog.saved
+                // The numbers are estimates.
+                model: backend.joiner.choices.map(each => each.most === 0
+                       ? qsTr("One file, about %1 tokens").arg(win.number(Number(each.tokens.toPrecision(2))))
+                       : qsTr("Up to %1 tokens each: %Ln files", "", each.files).arg(win.number(each.most)))
+                onModelChanged: currentIndex = 0
+                Accessible.name: qsTr("Size of the files")
+            }
+            CheckBox {
+                id: joinTimestamps
+                objectName: "joinTimestamps"
+                Layout.leftMargin: -8
+                text: qsTr("Timestamps")
+                checked: true
+                enabled: !backend.joiner.busy && !joinDialog.saved
+                onToggled: joinDialog.measure()
+            }
+            Label {
+                objectName: "joinStatus"
+                Layout.fillWidth: true
+                text: win.notice !== "" ? win.notice
+                      : backend.joiner.busy ? qsTr("A moment")
+                      : joinDialog.saved ? qsTr("Saved as %Ln files:", "", backend.joiner.saved.length) + "\n" + backend.joiner.saved[0]
+                      : backend.joiner.transcripts === 0 ? qsTr("There are no transcripts in Markdown or TXT.")
+                      : qsTr("%Ln transcripts", "", backend.joiner.transcripts)
+                textFormat: Text.PlainText
+                color: joinDialog.saved ? theme.accentText : theme.quietText
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+                PlainButton {
+                    text: qsTr("Close")
+                    onClicked: joinDialog.close()
+                }
+                AccentButton {
+                    objectName: "joinSave"
+                    text: joinDialog.saved ? qsTr("Open folder") : qsTr("Save")
+                    enabled: !backend.joiner.busy && backend.joiner.transcripts > 0
+                    focus: true
+                    onClicked: {
+                        if (joinDialog.saved)
+                            backend.openFolder()
+                        else
+                            backend.joiner.save(backend.joiner.choices[joinChoice.currentIndex].most)
                     }
                 }
             }
@@ -1384,6 +1786,8 @@ ApplicationWindow {
                     { keys: "Ctrl+M", action: qsTr("Speech models") },
                     { keys: "Ctrl+F", action: qsTr("Filter the list") },
                     { keys: "Ctrl+R", action: qsTr("Reload the list") },
+                    { keys: "Ctrl+Shift+F", action: qsTr("Search transcripts") },
+                    { keys: "Ctrl+J", action: qsTr("All transcripts of the list in one file") },
                     { keys: "Ctrl+N", action: qsTr("Name the speakers of the entry chosen in the list") },
                     { keys: "Space", action: qsTr("Tick an entry in the list") },
                     { keys: "Ctrl+O", action: qsTr("Open transcript") },

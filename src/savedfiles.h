@@ -6,6 +6,24 @@
 #include "collection.h"
 #include "job.h"
 
+// What the name of a saved file tells.
+struct SavedName {
+    QString id, ending;
+    int copy = 1;        // 2 for "… (2).md"
+    bool silent = false; // a video saved without its sound
+};
+// False for a file that isn't named like one.
+bool readSavedName(const QString &name, SavedName *saved);
+
+// The simple values at the top of a Markdown transcript, and how many speakers
+// it lists. The text may go on after that, or end anywhere.
+struct FrontMatter {
+    QHash<QString, QString> values;
+    int speakers = 0;
+    qsizetype end = 0; // where the rest begins
+};
+FrontMatter readFrontMatter(const QString &text);
+
 // What earlier runs left in a folder, by the video it is from. The folder is
 // all that is kept: whoever deletes a file gets it made again.
 class SavedFiles {
@@ -33,8 +51,8 @@ private:
     struct File {
         QString name;
         QString ending;
-        int copy = 1;        // 2 for "… (2).md"
-        bool silent = false; // a video saved without its sound
+        int copy = 1;
+        bool silent = false;
     };
     struct Details {
         QString title, published, duration;

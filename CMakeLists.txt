@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(omatranscribe VERSION 0.7.0 LANGUAGES CXX)
+project(omatranscribe VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 include(GNUInstallDirs)
-find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
+find_package(Qt6 6.7 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
 # Browsers keep their cookies in it.
 find_package(SQLite3 REQUIRED)
 

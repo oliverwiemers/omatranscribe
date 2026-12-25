@@ -229,6 +229,14 @@ void CollectionReader::start(const QString &url, const Login &login, int most) {
         });
 }
 
+void CollectionReader::restore(const Collection &collection) {
+    if (running())
+        return;
+    begin(0);
+    m_collection = collection;
+    emit grew();
+}
+
 void CollectionReader::stop() {
     m_stopped = true;
     m_command.stop();

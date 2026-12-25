@@ -13,6 +13,7 @@ class VideoList : public QAbstractListModel {
     Q_PROPERTY(int total READ total NOTIFY totalsChanged)
     Q_PROPERTY(int ticked READ ticked NOTIFY totalsChanged)
     Q_PROPERTY(int shown READ shown NOTIFY totalsChanged)
+    Q_PROPERTY(int done READ done NOTIFY totalsChanged)
     // As { name, count, ticked }, with ticked being 0, 1 for some, or 2 for all.
     Q_PROPERTY(QVariantList sections READ sections NOTIFY totalsChanged)
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
@@ -38,6 +39,7 @@ public:
     int total() const { return int(m_entries.size()); }
     int ticked() const;
     int shown() const { return int(m_rows.size()); }
+    int done() const; // that are There
     QVariantList sections() const;
     QString filter() const { return m_filter; }
     void setFilter(const QString &filter);
@@ -51,6 +53,8 @@ public:
     // Looks in the folder which are already there with these options.
     void compare(const Collection &collection, const JobOptions &options);
     QList<int> tickedPlaces() const;
+    // Those and no others, as far as they can be.
+    void tick(const QList<int> &places);
     void setState(int place, State state, const QString &note = {});
     void setTitle(int place, const QString &title);
     QString titleAt(int place) const { return m_entries.value(place).title; }
