@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <signal.h>
 #include <sqlite3.h>
+#include <sys/stat.h>
 
 #include "audio.h"
 #include "backend.h"
@@ -611,6 +612,84 @@ private slots:
         QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "video"}]})", path).problem, Probe::Silent);
         QCOMPARE(readFileProbe("{}", path).problem, Probe::Unreadable);
         QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "audio"}]})", "/nowhere.wav").problem, Probe::Unreadable);
+    }
+
+    void filesAreReadAsFfprobeReadsThem() {
+        const Studio studio;
+        const auto path = [&](const QString &name) { return studio.dir.filePath("own/" + name); };
+        const QByteArray sound = read(studio.record("sound.wav"));
+        QVERIFY(write(path("notes.txt"), ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=257\ntitle=Anfang  \u00e4\n"
+                                         "[CHAPTER]\nTIMEBASE=1/1000\nSTART=257\nEND=500\n"
+                                         "[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1001\ntitle=Ende\n"));
+        const auto convert = [&](const QStringList &arguments, const QString &name) {
+            return QProcess::execute("ffmpeg", QStringList{"-v", "error", "-y"} + arguments + QStringList{path(name)}) == 0;
+        };
+        QVERIFY(convert({"-i", path("sound.wav"), "-i", path("notes.txt"), "-map_metadata", "1", "-c:a", "flac"}, "chapters.mka"));
+        QVERIFY(convert({"-i", path("sound.wav"), "-t", "0.7", "-c:a", "aac"}, "sound.m4a"));
+        QVERIFY(convert({"-f", "lavfi", "-i", "color=s=64x64:d=0.3", "-c:v", "mpeg4"}, "silent.mp4"));
+        const QByteArray m4a = read(path("sound.m4a"));
+        QVERIFY(write(path("cut.m4a"), m4a.left(m4a.size() / 2)) && write(path("cut.wav"), sound.left(sound.size() / 2)));
+        QVERIFY(write(path("misnamed.mp3"), m4a) && write(path("empty.mp3"), "") && write(path("words.mp3"), "nothing"));
+        // It says it is GSM in stereo, which there is no decoder for.
+        QVERIFY(write(path("wrong.wav"), QByteArray(sound).replace(20, 4, QByteArray("\x31\0\2\0", 4))));
+
+        const std::atomic<bool> goOn{false}, cancelled{true};
+        QHash<QString, Probe> files;
+        for (const QString &name : QDir(path("")).entryList(QDir::Files) + QStringList{"missing.mp3"}) {
+            QProcess ffprobe;
+            ffprobe.start("ffprobe", ffprobeArguments(path(name)));
+            QVERIFY(ffprobe.waitForFinished());
+            const Probe theirs = readFileProbe(ffprobe.readAllStandardOutput(), path(name)), ours = readFile(path(name), goOn);
+            const auto all = [](const Probe &probe) {
+                QStringList text{QString::number(probe.problem), probe.video.id, probe.video.title, probe.video.url, QString::number(probe.video.durationMs)};
+                for (const Chapter &chapter : probe.video.chapters)
+                    text << QString::number(chapter.startMs) + ' ' + chapter.title;
+                return text;
+            };
+            QCOMPARE(all(ours), all(theirs));
+            files[name] = ours;
+        }
+        QCOMPARE(files["sound.wav"].problem, Probe::None);
+        QCOMPARE(files["sound.wav"].video.durationMs, 1000);
+        QCOMPARE(files["chapters.mka"].video.chapters.size(), 2);
+        QCOMPARE(files["chapters.mka"].video.chapters[1].startMs, 500);
+        QCOMPARE(files["misnamed.mp3"].problem, Probe::None);
+        QCOMPARE(files["silent.mp4"].problem, Probe::Silent);
+        for (const char *name : {"cut.m4a", "empty.mp3", "words.mp3", "wrong.wav", "missing.mp3"})
+            QCOMPARE(files[name].problem, Probe::Unreadable);
+        QCOMPARE(readFile(path("sound.wav"), cancelled).problem, Probe::Unreadable);
+    }
+
+    void filesLeadNowhereElse() {
+        const Studio studio;
+        const auto path = [&](const QString &name) { return studio.dir.filePath("own/" + name); };
+        const QByteArray sound = read(studio.record("sound.wav"));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QByteArray site = "http://127.0.0.1:" + QByteArray::number(server.serverPort()) + '/';
+        const QByteArray list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n%1\n#EXT-X-ENDLIST\n";
+        QVERIFY(write(path("here.m3u8"), QByteArray(list).replace("%1", "sound.wav")));
+        QVERIFY(write(path("web.m3u8"), QByteArray(list).replace("%1", site + "a.ts")));
+        QVERIFY(write(path("web.mp3"), QByteArray(list).replace("%1", site + "b.ts")));
+        QVERIFY(write(path("joined.wav"), "ffconcat version 1.0\nfile sound.wav\n"));
+        QVERIFY(write(path("locked.wav"), sound) && QFile::setPermissions(path("locked.wav"), {}));
+        // Neither of these ever ends.
+        QCOMPARE(::mkfifo(path("pipe.wav").toUtf8(), 0600), 0);
+        QVERIFY(QFile::link("/dev/zero", path("zero.wav")));
+
+        const QStringList names{"here.m3u8", "web.m3u8", "web.mp3", "joined.wav", "locked.wav", "pipe.wav", "zero.wav", "sound.wav"};
+        QStringList paths;
+        for (const QString &name : names)
+            paths << path(name);
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.startFiles(paths);
+        QTRY_COMPARE(ended.count(), 1);
+        QCOMPARE(reader.collection().videos.size(), names.size());
+        for (const ListedVideo &file : reader.collection().videos)
+            QCOMPARE(file.obstacle, file.url == paths.last() ? ListedVideo::None : ListedVideo::Silent);
+        QVERIFY(!server.waitForNewConnection(0));
+        QCOMPARE(contentId(path("pipe.wav")), QString());
     }
 
     void probeReadsAVideo() {
@@ -2155,11 +2234,91 @@ private slots:
         reader.stop();
         QTRY_COMPARE(ended.count(), 5);
         QVERIFY(reader.stopped() && !reader.running());
-        CollectionReader without(studio.tools.ytDlp, "/nowhere/ffprobe");
-        QSignalSpy gaveUp(&without, &CollectionReader::ended);
-        without.start(own);
-        QTRY_COMPARE(gaveUp.count(), 1);
-        QVERIFY(without.failure().contains("ffmpeg"));
+    }
+
+    void readerNeedsNoProgramForFiles() {
+        const Studio studio;
+        studio.record("a.wav");
+        const QByteArray before = qgetenv("PATH");
+        qputenv("PATH", "/nowhere");
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.start(studio.dir.filePath("own"));
+        const bool hasEnded = QTest::qWaitFor([&] { return ended.count() == 1; });
+        qputenv("PATH", before);
+        QVERIFY(hasEnded);
+        QCOMPARE(reader.failure(), QString());
+        QCOMPARE(reader.collection().videos.value(0).durationMs, 1000);
+
+        // Getting them does, and that is said once and not for each.
+        Studio without;
+        without.tools.ffmpeg = "/nowhere/ffmpeg";
+        const auto job = without.job();
+        Queue queue(job.get());
+        QSignalSpy started(&queue, &Queue::started), stuck(&queue, &Queue::ended);
+        Collection files = reader.collection();
+        files.videos << files.videos.first();
+        queue.start(without.options(), files, {0, 1});
+        QTRY_COMPARE(stuck.count(), 1);
+        QCOMPARE(started.count(), 1);
+        QVERIFY(queue.failure().contains("ffmpeg"));
+    }
+
+    void readerKeepsTheOrderOfFiles() {
+        const Studio studio;
+        const QString own = studio.dir.filePath("own");
+        QStringList first;
+        for (int i = 0; i < 100; ++i) {
+            first << studio.record(QString("%1.wav").arg(i));
+            // The same once more, further down.
+            QVERIFY(QFile::copy(first.last(), own + QString("/%1 again.wav").arg(i + 100)));
+        }
+        // It takes longest, and is still the first.
+        QVERIFY(write(first[0], read(first[0]) + QByteArray(400 << 10, '\0')));
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy grew(&reader, &CollectionReader::grew), ended(&reader, &CollectionReader::ended);
+        const auto files = [&] {
+            QStringList paths;
+            for (const ListedVideo &file : reader.collection().videos)
+                paths << file.url;
+            return paths;
+        };
+        reader.start(own);
+        QTRY_COMPARE(ended.count(), 1);
+        // The one that was changed isn't like its copy anymore.
+        QCOMPARE(files(), first + QStringList{own + "/100 again.wav"});
+        QCOMPARE(grew.count(), 101);
+        reader.start(own, {}, 7);
+        QTRY_COMPARE(ended.count(), 2);
+        QCOMPARE(files(), first.first(7));
+
+        // Stopped halfway it keeps what it has and ends once, and another can
+        // begin right away.
+        auto stopping = connect(&reader, &CollectionReader::grew, this, [&] {
+            if (reader.collection().videos.size() == 5) {
+                reader.stop();
+                reader.stop();
+            }
+        });
+        reader.start(own);
+        QTRY_COMPARE(ended.count(), 3);
+        disconnect(stopping);
+        QVERIFY(reader.stopped() && !reader.running() && reader.failure().isEmpty());
+        QCOMPARE(files(), first.first(5));
+        reader.startFiles({first[8], first[9]});
+        QTRY_COMPARE(ended.count(), 4);
+        QCOMPARE(files(), (QStringList{first[8], first[9]}));
+        QTest::qWait(50);
+        QCOMPARE(ended.count(), 4);
+        QCOMPARE(files().size(), 2);
+
+        // Gone while its files are read, at any point of it.
+        for (int count = 0; count < 20; ++count) {
+            auto leaving = std::make_unique<CollectionReader>(studio.tools.ytDlp);
+            leaving->start(own);
+            QTRY_VERIFY(leaving->collection().videos.size() >= count);
+            leaving.reset();
+        }
     }
 
     void readerUsesWhatArrived() {

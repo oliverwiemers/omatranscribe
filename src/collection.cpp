@@ -8,7 +8,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -257,8 +256,16 @@ QStringList channelTabs(const QString &url) {
     return tabs;
 }
 
-CollectionReader::CollectionReader(const QString &ytDlp, const QString &ffprobe, QObject *parent)
-    : QObject(parent), m_ytDlp(ytDlp), m_ffprobe(ffprobe) {}
+CollectionReader::CollectionReader(const QString &ytDlp, QObject *parent) : QObject(parent), m_ytDlp(ytDlp) {
+    // Whatever the processor has: mostly they wait for the disk.
+    m_pool.setMaxThreadCount(12);
+}
+
+CollectionReader::~CollectionReader() {
+    if (m_abandoned)
+        *m_abandoned = true;
+    m_pool.clear();
+}
 
 void CollectionReader::begin(int most) {
     m_collection = {};
@@ -267,6 +274,7 @@ void CollectionReader::begin(int most) {
     m_tabs.clear();
     m_lists = nullptr;
     m_before.reset();
+    m_abandoned.reset();
     m_onlyLists = m_stopped = m_wantsLogin = false;
 }
 
@@ -307,7 +315,9 @@ void CollectionReader::walk() {
             m_files << m_inFolder;
             m_folder.reset();
         } else if (m_paths.isEmpty()) {
-            return QStandardPaths::findExecutable(m_ffprobe).isEmpty() ? endFiles(tr("%1 isn't installed.").arg("ffmpeg")) : nextFile();
+            m_begun = m_taken = 0;
+            m_abandoned = std::make_shared<std::atomic<bool>>(false);
+            return readFiles();
         } else if (const QString path = m_paths.takeFirst(); QFileInfo(path).isDir()) {
             m_inFolder.clear();
             m_folder = std::make_unique<QDirIterator>(path, QDir::Files, QDirIterator::Subdirectories);
@@ -320,18 +330,45 @@ void CollectionReader::walk() {
     QTimer::singleShot(0, this, &CollectionReader::walk);
 }
 
-void CollectionReader::nextFile() {
-    if (m_stopped || m_files.isEmpty() || (m_most > 0 && m_collection.videos.size() >= m_most))
-        return endFiles();
-    const QString path = m_files.takeFirst();
-    m_command.start(m_ffprobe, ffprobeArguments(path), [this, path](bool, const QByteArray &output, const QString &) {
-        if (!m_stopped && m_collection.add(readFileProbe(output, path)))
+// Several at once, for a disk that has to fetch them first. They are taken in
+// their order all the same, so that of two that are alike the same one stays.
+void CollectionReader::readFiles() {
+    const auto wanted = [this] { return m_most > 0 ? m_most - m_collection.videos.size() : m_files.size(); };
+    while (wanted() > 0 && m_ready.contains(m_taken)) {
+        if (m_collection.add(m_ready.take(m_taken++)))
             emit grew();
-        nextFile();
-    });
+        if (m_stopped)
+            return; // stop() sees to the end
+    }
+    if (wanted() <= 0 || m_taken == m_files.size())
+        return endFiles();
+    // Enough that no thread has to wait for this one.
+    const qsizetype most = std::min<qsizetype>(wanted(), 4 * m_pool.maxThreadCount());
+    for (; m_begun < m_files.size() && m_begun - m_taken < most; ++m_begun)
+        m_pool.start([this, place = m_begun, path = m_files[m_begun], abandoned = m_abandoned] {
+            const Probe file = readFile(path, *abandoned);
+            if (*abandoned)
+                return;
+            QMetaObject::invokeMethod(
+                this,
+                [this, place, file, abandoned] {
+                    if (*abandoned)
+                        return;
+                    // Known by now, so this doesn't load anything.
+                    if (!canReadFiles())
+                        return endFiles(tr("%1 isn't installed.").arg("ffmpeg"));
+                    m_ready.insert(place, file);
+                    readFiles();
+                },
+                Qt::QueuedConnection);
+        });
 }
 
 void CollectionReader::endFiles(const QString &failure) {
+    if (m_abandoned)
+        *m_abandoned = true;
+    m_pool.clear();
+    m_ready.clear();
     m_folder.reset();
     m_readingFiles = false;
     m_failure = !failure.isEmpty()                 ? failure
@@ -450,4 +487,7 @@ void CollectionReader::restore(const Collection &collection) {
 void CollectionReader::stop() {
     m_stopped = true;
     m_command.stop();
+    // Without waiting for the threads, which may be held up by a slow disk.
+    if (m_readingFiles && m_abandoned && !m_abandoned->exchange(true))
+        QTimer::singleShot(0, this, [this] { endFiles(); });
 }

@@ -150,7 +150,7 @@ The window follows the Omarchy theme and language. It speaks English and German;
 
 ## Build
 
-Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `sqlite`, `ffmpeg`, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). For the login from Chromium and its relatives also `python-secretstorage`. The first build downloads transcribe.cpp 0.6.0 and checks its hash.
+Needs `cmake`, `pkgconf`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `sqlite`, `ffmpeg` with its headers, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). For the login from Chromium and its relatives also `python-secretstorage`. The first build downloads transcribe.cpp 0.6.0 and checks its hash.
 
 ```bash
 bin/build                               # into build/

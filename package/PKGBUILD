@@ -51,5 +51,12 @@ check() {
 }
 
 package() {
+  # The app loads these by itself, so makepkg doesn't see that it needs the ones
+  # it was built against. They are only known here, hence not in the list above.
+  mapfile -t -O "${#depends[@]}" depends < <(
+    for library in libavcodec libavformat libavutil; do
+      echo "$library.so=$(pkg-config --modversion "$library" | cut -d. -f1)-64"
+    done
+  )
   DESTDIR="$pkgdir" cmake --install build --prefix /usr
 }
