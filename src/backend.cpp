@@ -519,12 +519,12 @@ void Backend::start(const QString &link, bool playlist) {
     m_job.start(options);
 }
 
-void Backend::startList(const QList<int> &places) {
+void Backend::startList(const QList<int> &places, const std::shared_ptr<const SavedFiles> &justRead) {
     Run run{m_listUrl, m_listOnRequest, m_listFiles, m_reader.collection(), places, m_options, m_options.login.browser, QDateTime::currentDateTime()};
     run.options.login = {};
     m_runs.begin(run);
     m_keepRunning = std::make_unique<QEventLoopLocker>();
-    m_queue.start(m_options, m_reader.collection(), places);
+    m_queue.start(m_options, m_reader.collection(), places, justRead);
 }
 
 // It was done since the list was started, also if it isn't in its folder anymore.
@@ -575,18 +575,20 @@ void Backend::resume() {
     m_listOnRequest = run.playlist;
     emit taken(run.files.isEmpty() ? isLocal(run.url) ? shortPath(run.url) : run.url : QString(), run.playlist);
     m_reader.restore(run.collection);
+    // Once for the list, for what follows here and for the queue.
+    m_justRead = std::make_shared<const SavedFiles>(SavedFiles::folderFor(m_options.outputDirectory, run.collection));
     emit optionsChanged();
+    const std::shared_ptr<const SavedFiles> files = std::exchange(m_justRead, {});
     // What is done counts as part of it, but not what it takes a login for, nor
     // what someone took out of the folder meanwhile.
-    const SavedFiles files(m_listFolder);
     QList<int> places;
     for (const int place : std::as_const(run.places)) {
         const ListedVideo &video = run.collection.videos[place];
-        if (video.canGet(bool(m_options.login)) && (!files.missing(m_options, video).wantsAnything() || !wasDone(run, video)))
+        if (video.canGet(bool(m_options.login)) && (!files->missing(m_options, video).wantsAnything() || !wasDone(run, video)))
             places << place;
     }
     m_list.tick(places);
-    startList(places);
+    startList(places, files);
 }
 
 void Backend::dismissUnfinished() {
@@ -627,7 +629,7 @@ void Backend::readList(const QString &url, const QStringList &files, bool anew) 
 void Backend::compareList() {
     if (!listed() || running())
         return;
-    m_list.compare(m_reader.collection(), m_options, &m_history);
+    m_list.compare(m_reader.collection(), m_options, &m_history, m_justRead);
     m_listFolder = SavedFiles::folderFor(m_options.outputDirectory, m_reader.collection());
     emit listChanged();
     emit historyChanged();
