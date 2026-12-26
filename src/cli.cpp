@@ -447,7 +447,8 @@ History historyWith(const QString &outputDirectory) {
 }
 
 int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json) {
-    History history = historyWith(options.outputDirectory);
+    // Only one list leaves out what was done before. The others just add to it.
+    History history = links.size() == 1 && !again ? historyWith(options.outputDirectory) : History();
     EngineTranscriber transcriber;
     ModelStore models;
     Job first(&transcriber, &models, {}), second(&transcriber, &models, {});
@@ -642,7 +643,9 @@ int list(const QStringList &arguments) {
     CollectionReader reader("yt-dlp");
     onInterrupt(&reader, [&] { reader.stop(); });
     const bool json = parser.isSet("json");
-    const History history = historyWith({});
+    // Only --json tells what was done before, and with many transcripts it takes
+    // seconds to find out.
+    const History history = json ? historyWith({}) : History();
     QJsonArray videos;
     int shown = 0;
     // A big channel takes a while, so each is shown as it comes.

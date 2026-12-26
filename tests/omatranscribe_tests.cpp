@@ -3422,6 +3422,41 @@ private slots:
         QVERIFY(files[1].toObject().value("file").toString().endsWith("/own/broken.mp3"));
     }
 
+    void commandLineReadsTheHistoryWhenNeeded() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        const QString home = studio.dir.filePath("home"), history = home + "/.local/state/omatranscribe/history.jsonl";
+        const QString folder = home + "/Downloads/Omatranscribe/Kanal [@k]";
+        QVERIFY(QDir().mkpath(folder) && write(folder + "/Video a [a].md", "---\nurl: \"https://www.youtube.com/watch?v=a\"\n---\n"));
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("HOME", home);
+        process.setProcessEnvironment(environment);
+        const auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+
+        // The plain list doesn't say what was done, so it doesn't look for it.
+        QCOMPARE(run({"list", link}), 0);
+        QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
+        QVERIFY(!QFile::exists(history));
+        // Single links are fetched whatever was done before, and only add to it.
+        QCOMPARE(run({"get", "https://youtu.be/b", "https://youtu.be/c", "--no-transcript", "--audio"}), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QCOMPARE(lines(history), 2);
+        QVERIFY(!read(history).contains("looked_through"));
+        // The first that does say it still finds what is in the folder, also in one further down.
+        QCOMPARE(run({"list", link, "--json"}), 0);
+        const QJsonArray videos = QJsonDocument::fromJson(process.readAllStandardOutput()).object().value("videos").toArray();
+        QCOMPARE(videos.size(), 3);
+        QCOMPARE(videos[0].toObject().value("done").toArray(), QJsonArray{"md"});
+        QCOMPARE(videos[1].toObject().value("done").toArray(), QJsonArray{"audio"});
+        QVERIFY(read(history).contains("looked_through"));
+    }
+
     void commandLineUsesALogin() {
         Studio studio;
         const Browsers browsers;
