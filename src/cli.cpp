@@ -642,7 +642,9 @@ int list(const QStringList &arguments) {
     CollectionReader reader("yt-dlp");
     onInterrupt(&reader, [&] { reader.stop(); });
     const bool json = parser.isSet("json");
-    const History history = historyWith({});
+    // Only --json tells what was done before, and with many transcripts it takes
+    // seconds to find out.
+    const History history = json ? historyWith({}) : History();
     QJsonArray videos;
     int shown = 0;
     // A big channel takes a while, so each is shown as it comes.
