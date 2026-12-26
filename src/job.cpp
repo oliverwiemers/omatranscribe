@@ -8,11 +8,10 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
-#include <cstring>
 
-#include "audio.h"
 #include "localfiles.h"
 #include "modelstore.h"
+#include "sound.h"
 #include "speakernames.h"
 #include "ytdlp.h"
 
@@ -68,6 +67,8 @@ Job::Job(Transcriber *transcriber, ModelStore *models, const Tools &tools, QObje
 
 Job::~Job() {
     m_cancel = true;
+    if (m_sound)
+        m_sound->stop();
     if (m_thread)
         m_thread->wait();
 }
@@ -157,6 +158,8 @@ void Job::cancel() {
     } else {
         // The process or the thread notices, stops, and ends the job.
         m_command.stop();
+        if (m_sound)
+            m_sound->stop();
     }
 }
 
@@ -358,16 +361,8 @@ void Job::fetchModel() {
 void Job::prepare() {
     setStage(Preparing);
     const QString media = isLocal(m_options.url) ? m_options.url : QFileInfo(m_mediaPath).absoluteFilePath();
-    run(m_tools.ffmpeg,
-        {"-nostdin", "-v", "error", "-i", media, "-map", "0:a:0", "-ac", "1", "-ar",
-         QString::number(kSampleRate), "-f", "s16le", "-"},
-        [this](bool ok, const QByteArray &output, const QString &errors) {
-            if (!ok)
-                return fail(tr("Reading the sound failed: %1").arg(errors.trimmed().section('\n', -1)));
-            m_pcm.resize(size_t(output.size()) / sizeof(qint16));
-            std::memcpy(m_pcm.data(), output.constData(), m_pcm.size() * sizeof(qint16));
-            transcribe();
-        });
+    m_sound = std::make_unique<Sound>(m_tools.ffmpeg, media, m_video.durationMs);
+    transcribe();
 }
 
 void Job::inBackground(std::function<void()> work, std::function<void()> then) {
@@ -383,27 +378,41 @@ void Job::inBackground(std::function<void()> work, std::function<void()> then) {
     m_thread->start();
 }
 
-Transcriber::Progress Job::progressFromThread() {
-    return [this, stage = m_stage](double fraction) {
+Transcriber::Progress Job::progressFromThread(Stage stage) {
+    return [this, stage](qsizetype samples) {
         QMetaObject::invokeMethod(
             this,
-            [this, stage, fraction] {
+            [this, stage, fraction = m_sound->fraction(samples)] {
+                // What is left can turn out to be more than it seemed.
                 if (m_stage == stage)
-                    setProgress(fraction);
+                    setProgress(fraction < 0 ? -1 : std::max(m_progress, fraction));
             },
             Qt::QueuedConnection);
     };
 }
 
 void Job::transcribe() {
-    setStage(Transcribing);
     const QString language = m_options.language.isEmpty() ? m_video.language : m_options.language;
     auto result = std::make_shared<Transcriber::Result>();
     inBackground(
-        [this, result, language, model = m_models->path(m_options.model), progress = progressFromThread()] {
-            *result = m_transcriber->run(model, m_pcm, language, m_cancel, progress);
+        [this, result, language, model = m_models->path(m_options.model), progress = progressFromThread(Transcribing)] {
+            m_sound->open();
+            // What can't be read at all doesn't take a model to find out.
+            if (!m_cancel && m_sound->error().isEmpty()) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this] {
+                        if (m_stage == Preparing)
+                            setStage(Transcribing);
+                    },
+                    Qt::QueuedConnection);
+                *result = m_transcriber->run(model, *m_sound, language, m_cancel, progress);
+            }
+            m_sound->close();
         },
         [this, result, language] {
+            if (const QString problem = m_sound->error(); !problem.isEmpty())
+                return fail(tr("Reading the sound failed: %1").arg(problem));
             if (result->foreignLanguage)
                 return fail(tr("This speech model doesn't know the language of the video (%1). Whisper does.").arg(language));
             if (!result->error.isEmpty())
@@ -421,8 +430,12 @@ void Job::findSpeakers() {
     auto voices = std::make_shared<Transcriber::Voices>();
     auto result = std::make_shared<Transcript>(m_transcript);
     inBackground(
-        [this, voices, result, model = m_models->path("speakers"), progress = progressFromThread()] {
-            *voices = m_transcriber->findSpeakers(model, m_pcm, m_cancel, progress);
+        [this, voices, result, model = m_models->path("speakers"), progress = progressFromThread(FindingSpeakers)] {
+            m_sound->open();
+            *voices = m_transcriber->findSpeakers(model, *m_sound, m_cancel, progress);
+            m_sound->close();
+            if (const QString problem = m_sound->error(); !problem.isEmpty())
+                voices->error = problem;
             *result = withSpeakers(*result, voices->turns);
         },
         [this, voices, result] {
@@ -518,7 +531,7 @@ void Job::failedToLoad(const QString &errors) {
 }
 
 void Job::end(Stage stage) {
-    m_pcm = {};
+    m_sound.reset();
     // Audio that wasn't to stay does so all the same when it's all there is.
     if (m_work && m_mediaPath.startsWith(m_work->path())) {
         const QString sound = m_mediaPath, kept = QDir(m_options.outputDirectory).filePath(QFileInfo(sound).fileName());

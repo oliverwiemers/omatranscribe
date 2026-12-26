@@ -185,6 +185,7 @@
   "That isn't a link, and there is no file of that name.": "That isn't a link, and there is no file of that name.",
   "The desktop's file dialog isn't available.": "The desktop's file dialog isn't available.",
   "The downloaded speech model is damaged. Please try again.": "The downloaded speech model is damaged. Please try again.",
+  "The file has changed in the meantime.": "The file has changed in the meantime.",
   "The first %1": "The first %1",
   "The login from %1 couldn't be checked: %2": "The login from %1 couldn't be checked: %2",
   "The login from %1 couldn't be read.": "The login from %1 couldn't be read.",

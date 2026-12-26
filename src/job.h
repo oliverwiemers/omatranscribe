@@ -6,7 +6,6 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <vector>
 
 #include "command.h"
 #include "logins.h"
@@ -16,6 +15,7 @@
 
 class ModelStore;
 class QThread;
+class Sound;
 
 struct JobOptions {
     QString url; // or the path of a file of one's own
@@ -115,7 +115,7 @@ private:
     void run(const QString &program, const QStringList &arguments, Command::Finished finished, Command::Line onLine = {});
     // Does the work on a thread, and then goes on here unless it was cancelled.
     void inBackground(std::function<void()> work, std::function<void()> then);
-    Transcriber::Progress progressFromThread();
+    Transcriber::Progress progressFromThread(Stage stage);
     void begin(const JobOptions &options);
     void lookUp();
     void lookAtFile();
@@ -157,6 +157,6 @@ private:
     std::unique_ptr<QTemporaryDir> m_work;
     Command m_command;
     QThread *m_thread = nullptr;
-    std::vector<qint16> m_pcm;
+    std::unique_ptr<Sound> m_sound;
     std::atomic<bool> m_cancel{false};
 };
