@@ -220,6 +220,19 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 
 9. **Gedächtnis:** erledigt am 26.12.2026. Die App merkt sich, was in welchem Format schon erledigt ist, und zeigt bei jedem Link auf einen Kanal alle Reiter zur Auswahl. Die Liste eines Kanals behält sie und fragt nur nach neuen Videos.
 
+10. **Tempo:** erledigt am 26.12.2026. Eigene Ordner, bekannte Kanäle, Suche und lange Aufnahmen brauchen einen Bruchteil der Zeit oder des Speichers, und ein kurzer Netzausfall kostet keine Liste mehr.
+
+### Etappe 10 im Einzelnen
+
+Gemessen auf einem Ryzen 5900X, die großen Bestände sind künstlich.
+
+- **Eigene Ordner:** Die App startete für jede Datei ein eigenes ffprobe, und fast die ganze Zeit ging für diese Starts drauf. Sie liest die Dateien jetzt selbst mit den Bibliotheken von ffmpeg: 1.000 Dateien in 0,09 statt 40 s. Das Paket hängt deshalb an der Hauptversion dieser Bibliotheken und muss neu gebaut werden, wenn ffmpeg sie anhebt.
+- **Bekannte Kanäle auf der Kommandozeile:** 1.873 Videos in 1,9 statt 19 s, weil sie wie das Fenster nur nach Neuem fragt.
+- **Lange Aufnahmen:** Der Ton wird gelesen, während er transkribiert wird. Vorher lag er ganz und doppelt im Speicher: Bei 10 Stunden waren das 2,3 GB, jetzt sind es 0,2 GB, und der erste Text kommt nach 1,4 statt 48 s.
+- **Viele Transkripte:** Bei 20.000 dauert die Suche nach einem seltenen Wort 0,18 statt 3,2 s, und das Fenster erscheint nach 0,14 statt 3,8 s, wenn die Dateien nicht im Cache sind. Bei 5.000 ist die Übersicht nach `--items 1-20` in 0,34 statt 5,1 s geschrieben.
+- **Abgerissene Listen** galten als vollständig, zum Beispiel 683 von 1.873 Videos. Jetzt sagen Fenster und Kommandozeile, dass etwas fehlt.
+- **Videos in Stücken** (HLS, DASH) werden ganz gespeichert oder gar nicht. yt-dlp lässt sonst aus, was es nicht bekommt, und macht aus dem Rest eine Datei, der man es nicht ansieht.
+
 ### Etappe 9 im Einzelnen
 
 - **Gedächtnis:** `~/.local/state/omatranscribe/history.jsonl` bekommt bei jedem Speichern eine Zeile mit Video, Datum und Dateien. Es liegt nicht in `~/.config`, weil es ständig wächst und verrät, was jemand ansieht, während Einstellungen oft in Dotfiles veröffentlicht werden. Fenster und Kommandozeile teilen es sich.
