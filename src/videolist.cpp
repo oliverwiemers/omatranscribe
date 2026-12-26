@@ -208,13 +208,15 @@ void VideoList::grow(const Collection &collection) {
     emit totalsChanged();
 }
 
-void VideoList::compare(const Collection &collection, const JobOptions &options, History *history) {
+void VideoList::compare(const Collection &collection, const JobOptions &options, History *history,
+                        const std::shared_ptr<const SavedFiles> &justRead) {
     // With nothing picked, nothing can be said about it.
     if (!options.wantsAnything())
         return;
     JobOptions here = options;
     here.outputDirectory = SavedFiles::folderFor(options.outputDirectory, collection);
-    const SavedFiles files(here.outputDirectory);
+    const std::shared_ptr<const SavedFiles> there = SavedFiles::in(here.outputDirectory, justRead);
+    const SavedFiles &files = *there;
     if (history)
         history->learn(files);
     for (int place = 0; place < m_entries.size(); ++place) {

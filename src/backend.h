@@ -236,7 +236,7 @@ private:
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url, const QStringList &files = {}, bool anew = false);
-    void startList(const QList<int> &places);
+    void startList(const QList<int> &places, const std::shared_ptr<const SavedFiles> &justRead = {});
     void findUnfinished();
     bool wasDone(const Run &run, const ListedVideo &video) const;
     // Makes room for another link or list.
@@ -266,6 +266,8 @@ private:
     VideoList m_list;
     QString m_listUrl, m_listFolder;
     QStringList m_listFiles; // chosen, instead of an url
+    // The list's folder, only while resume() is at it.
+    std::shared_ptr<const SavedFiles> m_justRead;
     // The list is for a link that led to a single video too.
     bool m_listOnRequest = false;
     History m_history;

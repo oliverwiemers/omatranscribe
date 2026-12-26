@@ -86,6 +86,10 @@ SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
     }
 }
 
+std::shared_ptr<const SavedFiles> SavedFiles::in(const QString &folder, const std::shared_ptr<const SavedFiles> &justRead) {
+    return justRead && justRead->m_folder == folder ? justRead : std::make_shared<const SavedFiles>(folder);
+}
+
 QString SavedFiles::idOf(const ListedVideo &video) const {
     const QString id = fileId(video.id);
     return m_files.contains(id) ? id : m_idsByUrl.value(video.url);

@@ -28,6 +28,8 @@
 #include <filesystem>
 #include <signal.h>
 #include <sqlite3.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 #include "audio.h"
 #include "backend.h"
@@ -1808,6 +1810,13 @@ private slots:
         QCOMPARE(skipped[0][1].toStringList().size(), 1);
         const QByteArray index = read(queue.indexPath());
         QVERIFY(index.indexOf("[a].md") < index.indexOf("[b].md") && index.indexOf("[b].md") < index.indexOf("[c].md"));
+
+        // What was read of another folder says nothing about this one.
+        const int before = studio.calls();
+        queue.start(studio.options(), list, {0, 1}, std::make_shared<const SavedFiles>(studio.dir.filePath("bin")));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.skipped(), 2);
+        QCOMPARE(studio.calls(), before);
         QCOMPARE(leftovers(), QStringList());
     }
 
@@ -3165,6 +3174,45 @@ private slots:
         Backend later(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
         QTest::qWait(50);
         QVERIFY(later.unfinished().isEmpty());
+    }
+
+    void backendReadsTheFolderOnceToGoOn() {
+        Studio studio;
+        studio.list({"a", "b", "c", "d"});
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nformats=1\nkeepAudio=false\n"));
+        {
+            Backend before(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+            before.start(link);
+            QTRY_COMPARE_WITH_TIMEOUT(before.stage(), QString("Listed"), 10000);
+            // What came into the folder since the list was read counts as well.
+            QVERIFY(QDir().mkpath(studio.folder()) && write(studio.folder() + "/Video a [a].md", "text"));
+            connect(before.list(), &QAbstractItemModel::dataChanged, this, [&] { studio.transcriber.wait = studio.has("b", ".md"); });
+            before.start(link);
+            QTRY_VERIFY_WITH_TIMEOUT(studio.has("b", ".md") && before.stage() == "Transcribing", 10000);
+            QVERIFY(!studio.has("a", ".md"));
+        }
+        studio.transcriber.wait = false;
+        Backend after(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_COMPARE(after.unfinished()["done"].toInt(), 2);
+        // And so does what came since the window offered to go on.
+        const QString c = studio.folder() + "/Video c [c].md";
+        QVERIFY(write(c, "text"));
+        const int watch = inotify_init1(IN_NONBLOCK);
+        QVERIFY(watch >= 0 && inotify_add_watch(watch, QFile::encodeName(c).constData(), IN_OPEN | IN_CLOSE) >= 0);
+        after.resume();
+        // Being watched itself, the file has no name in there.
+        inotify_event events[64];
+        const ssize_t size = ::read(watch, events, sizeof events);
+        ::close(watch);
+        int opened = 0;
+        for (ssize_t i = 0; i < size / ssize_t(sizeof *events); ++i)
+            opened += bool(events[i].mask & IN_OPEN);
+        QCOMPARE(opened, 1);
+        QTRY_COMPARE_WITH_TIMEOUT(after.stage(), QString("Done"), 10000);
+        QVERIFY(!studio.has("c", ".md") && studio.has("d", ".md"));
+        QCOMPARE(after.listProgress()["skipped"].toInt(), 3);
+        QCOMPARE(after.list()->done(), 4);
     }
 
     void backendRemembersWhatWasDone() {
