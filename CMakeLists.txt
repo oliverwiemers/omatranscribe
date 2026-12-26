@@ -13,6 +13,10 @@ include(GNUInstallDirs)
 find_package(Qt6 6.7 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
 # Browsers keep their cookies in it.
 find_package(SQLite3 REQUIRED)
+# The libraries ffprobe is made of. Only their headers: the app loads them when
+# it first reads a file, see localfiles.cpp.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFmpeg REQUIRED libavformat libavcodec libavutil)
 
 # transcribe.cpp runs the speech models. Its release carries the libraries but
 # no headers, so third_party has those, and both are pinned to one version: the
@@ -50,7 +54,7 @@ set_target_properties(transcribe PROPERTIES
 file(GLOB omatranscribe_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM omatranscribe_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(omatranscribe_core STATIC ${omatranscribe_sources})
-target_include_directories(omatranscribe_core PUBLIC src)
+target_include_directories(omatranscribe_core PUBLIC src PRIVATE ${FFmpeg_INCLUDE_DIRS})
 target_link_libraries(omatranscribe_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus ${SQLite3_LIBRARIES} transcribe)
 target_compile_options(omatranscribe_core PUBLIC -Wall -Wextra)

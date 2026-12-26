@@ -171,6 +171,7 @@ QString SavedFiles::folderFor(const QString &parent, const Collection &collectio
 QString SavedFiles::index(const Collection &collection, const QString &previous) const {
     struct Line {
         QString file, title, published, duration;
+        qsizetype place; // in the previous one, or its end
     };
     QList<Line> lines;
     QSet<QString> listed;
@@ -187,7 +188,7 @@ QString SavedFiles::index(const Collection &collection, const QString &previous)
         if (name.isEmpty())
             name = file.section(" [", 0, -2);
         lines << Line{file, name.isEmpty() ? id : name, details.published,
-                      details.duration.isEmpty() && durationMs > 0 ? timestamp(durationMs) : details.duration};
+                      details.duration.isEmpty() && durationMs > 0 ? timestamp(durationMs) : details.duration, previous.size()};
     };
     for (const ListedVideo &video : collection.videos)
         add(idOf(video), video.title, video.durationMs);
@@ -195,13 +196,28 @@ QString SavedFiles::index(const Collection &collection, const QString &previous)
     const qsizetype known = lines.size();
     for (auto it = m_files.begin(); it != m_files.end(); ++it)
         add(it.key(), {}, 0);
-    std::sort(lines.begin() + known, lines.end(), [&](const Line &a, const Line &b) {
-        const auto place = [&](const Line &line) {
-            const qsizetype at = previous.indexOf("(<" + line.file + ">)");
-            return at < 0 ? previous.size() : at;
-        };
-        return std::pair(place(a), a.file) < std::pair(place(b), b.file);
-    });
+
+    // There may be thousands, and to search all of the previous one each time two
+    // are compared takes seconds then, or minutes. So it is read once, for the
+    // first link to each.
+    QHash<QStringView, qsizetype> sought; // the lines by their files
+    qsizetype longest = 0;
+    for (qsizetype i = known; i < lines.size(); ++i) {
+        sought.insert(lines[i].file, i);
+        longest = std::max(longest, lines[i].file.size());
+    }
+    for (qsizetype at = 0; !sought.isEmpty() && (at = previous.indexOf("(<", at)) >= 0; ++at) {
+        const QStringView link = QStringView(previous).mid(at + 2, longest + 2);
+        // A name can have a ">)" in it, so the first isn't always its end.
+        for (qsizetype end = 0; (end = link.indexOf(QLatin1String(">)"), end)) >= 0; ++end) {
+            if (const auto line = sought.constFind(link.left(end)); line != sought.constEnd()) {
+                lines[*line].place = at;
+                sought.erase(line);
+            }
+        }
+    }
+    std::sort(lines.begin() + known, lines.end(),
+              [](const Line &a, const Line &b) { return std::pair(a.place, a.file) < std::pair(b.place, b.file); });
 
     QString out = "---\ntitle: " + quoted(collection.title) + '\n';
     if (!collection.channel.isEmpty() && collection.channel != collection.title)

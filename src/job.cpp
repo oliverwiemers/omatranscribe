@@ -106,6 +106,7 @@ void Job::begin(const JobOptions &options) {
     m_warnings.clear();
     m_isCollection = false;
     m_isStuck = false;
+    m_isOffline = false;
     m_wantsLogin = false;
     m_cancel = false;
     m_work.reset();
@@ -197,6 +198,7 @@ void Job::lookUp() {
             break;
         }
         m_video = probe.video;
+        m_inPieces = probe.inPieces;
         QFile info(m_work->filePath("info.json"));
         if (!info.open(QIODevice::WriteOnly) || info.write(output) != output.size())
             return fail(info.errorString());
@@ -270,7 +272,7 @@ void Job::useOrDownload(const QString &name) {
 }
 
 QStringList Job::downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
-                                   const QString &infoFile) {
+                                   const QString &infoFile, bool inPieces) {
     QStringList arguments = ytDlpBasics() + loginArguments(options.login, options.url) + streamArguments(options);
     arguments << "--no-simulate" << "--quiet" << "--progress" << "--newline" << "--no-mtime" << "--embed-metadata"
               << "--progress-template"
@@ -288,6 +290,11 @@ QStringList Job::downloadArguments(const JobOptions &options, const QString &nam
             arguments << "--merge-output-format" << container;
         arguments << "--remux-video" << container;
     }
+
+    // Ten tries, over more than a minute, and each goes on where the last one got
+    // to. Not with pieces: it would wait that long for every single one of them.
+    if (!inPieces)
+        arguments << "--retry-sleep" << "http:exp=1:10";
 
     // The title is a name here, not a template.
     arguments << "-o" << QString(name).replace('%', "%%") + ".%(ext)s"
@@ -309,7 +316,7 @@ void Job::download(const QString &name) {
         QDir().mkpath(options.outputDirectory);
     }
     run(
-        m_tools.ytDlp, downloadArguments(options, name, m_work->path(), m_work->filePath("info.json")),
+        m_tools.ytDlp, downloadArguments(options, name, m_work->path(), m_work->filePath("info.json"), m_inPieces),
         [this](bool ok, const QByteArray &, const QString &errors) {
             if (!ok || m_mediaPath.isEmpty())
                 return lostLogin(errors) ? void() : failedToLoad(errors);
@@ -514,6 +521,8 @@ bool Job::lostLogin(const QString &errors) {
 
 void Job::failedToLoad(const QString &errors) {
     m_wantsLogin = !m_options.login && ::wantsLogin(m_options.url, errors);
+    // Some of the pieces may have become a file, which would pass for all of it.
+    m_isOffline = m_mediaPath.isEmpty() && ytDlpIsOffline(errors);
     fail(ytDlpError(errors), ytDlpIsStuck(errors));
 }
 
