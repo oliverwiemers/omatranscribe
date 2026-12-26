@@ -3,11 +3,14 @@
 #include <QByteArray>
 #include <QDateTime>
 #include <QDirIterator>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
+#include <QThreadPool>
+#include <atomic>
 #include <memory>
 
 #include "command.h"
@@ -46,7 +49,7 @@ struct Collection {
 
     // Takes one line of yt-dlp's list; false when it has no new video in it.
     bool add(const QByteArray &json);
-    // Takes what readFileProbe() made of a file; false when it has the same already.
+    // Takes what readFile() made of a file; false when it has the same already.
     bool add(const Probe &file);
 
 private:
@@ -74,22 +77,25 @@ QString channelOf(const QString &url);
 // link to a YouTube channel.
 QStringList channelTabs(const QString &url);
 
-// Reads a list with yt-dlp, or files with ffprobe. A big channel takes a minute,
+// Reads a list with yt-dlp, or files by itself. A big channel takes a minute,
 // so the videos arrive a few at a time and can be used as they do.
 class KnownLists;
 class CollectionReader : public QObject {
     Q_OBJECT
 
 public:
-    explicit CollectionReader(const QString &ytDlp, const QString &ffprobe = "ffprobe", QObject *parent = nullptr);
+    explicit CollectionReader(const QString &ytDlp, QObject *parent = nullptr);
+    ~CollectionReader() override;
 
     // At most the first this many, or all with 0. The url may be the path of a
     // folder, for all sound and video in it and in the folders it holds.
     void start(const QString &url, const Login &login = {}, int most = 0);
     // Also the other tabs of a channel, when the link is to one of them. One
     // that is known is only asked for what is new, unless it is to be read anew;
-    // stopped at that, it is as it was.
-    void startWhole(const QString &url, const Login &login = {}, const KnownLists *lists = nullptr, bool anew = false);
+    // stopped at that, it is as it was. With most, one that isn't known is read
+    // only that far; one that is comes whole, so that each video has the same
+    // place whatever was asked for.
+    void startWhole(const QString &url, const Login &login = {}, const KnownLists *lists = nullptr, bool anew = false, int most = 0);
     // Files, and what is in the folders among them.
     void startFiles(const QStringList &paths, int most = 0);
     // Has one that was read before, as if it had just arrived.
@@ -101,6 +107,9 @@ public:
     const Collection &collection() const { return m_collection; }
     // Empty when there are videos, and the login was of use.
     QString failure() const { return m_failure; }
+    // Why there may be more than what arrived, although nobody stopped it; empty
+    // when that is all that was asked for.
+    QString gap() const { return m_gap; }
     bool wantsLogin() const { return m_wantsLogin; }
     bool stopped() const { return m_stopped; }
 
@@ -113,16 +122,25 @@ private:
     void read(const QStringList &urls, const Login &login);
     void readAll();
     // What was read is all there is; false when something is missing from it.
-    bool keep(const QString &errors);
+    bool keep();
+    QString gapIn(bool ok, const QString &errors) const;
+    // A look at the newest goes by itself only as far as it should.
+    bool hasEnough() const { return m_most > 0 && !m_before && m_collection.videos.size() >= m_most; }
     void walk();
-    void nextFile();
+    void readFiles();
     void endFiles(const QString &failure = {});
 
-    QString m_ytDlp, m_ffprobe;
+    QString m_ytDlp;
     // The paths to look at, the folder it is in and what that has, and the files.
     QStringList m_paths, m_inFolder, m_files;
     std::unique_ptr<QDirIterator> m_folder;
     bool m_readingFiles = false;
+    // How many files were given to a thread, and how many of them were taken
+    // back in their order; those that are done before their turn wait here.
+    qsizetype m_begun = 0, m_taken = 0;
+    QHash<qsizetype, Probe> m_ready;
+    // For the threads that read these files: what they find is of no use anymore.
+    std::shared_ptr<std::atomic<bool>> m_abandoned;
     int m_most = 0;
     bool m_onlyLists = false, m_stopped = false, m_wantsLogin = false;
     Collection m_collection;
@@ -133,6 +151,8 @@ private:
     const KnownLists *m_lists = nullptr;
     std::unique_ptr<Collection> m_before;
     QDateTime m_whole;
-    QString m_failure;
+    QString m_failure, m_gap;
     Command m_command;
+    // Last, so that it is gone first: its threads report to all of the above.
+    QThreadPool m_pool;
 };

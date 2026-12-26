@@ -12,7 +12,7 @@ Paste the link of a video, a playlist or a channel, or drop files of your own, a
 
 - **Transcript, audio, video**, in any combination. A transcript needs the sound, so asking for one ticks the audio too.
 - **Playlists and channels.** Pick the videos from a list, by section, by title or the newest few, and they are done one after the other, the next one loading while the one before it is transcribed. They get a folder of their own with an `index.md` that links every transcript, which is what to hand to an agent. While it runs, the window shows how far the list is and about how long the rest takes, and the finished videos can stay in place, go to the end or be hidden.
-- **Channels are remembered.** The first time, a big one takes a minute or two to list. After that the app asks only for what is new, which takes seconds, and reads all of it again once a week or when you press Reload.
+- **Channels are remembered.** The first time, a big one takes a minute or two to list. After that the app asks only for what is new, which takes seconds, and reads all of it again once a week, or when you press Reload or say `--reload`. An older video that was deleted or renamed shows only then.
 - **Search what was said.** Ctrl+Shift+F looks through every transcript for a few words or an exact phrase, and a click opens the video at that moment.
 - **All in one file**, for AI services that take only a few: the transcripts of a whole channel together, or in parts of a size you pick, with about how many tokens that is.
 - **Your own files.** Drop audio and video files or whole folders into the window, choose them, or name them on the command line. Anything ffmpeg can read will do, and it is only read.
@@ -60,7 +60,11 @@ omatranscribe models                                # which are here, and how bi
 
 None of these need a display. `get` prints the path of each file it saved, or one JSON object with `--json`; progress and errors go to stderr. The exit code is 0 when all of it worked, 1 when something didn't, and 2 for a mistake in the command. `omatranscribe --help` lists every option.
 
-A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. `--again` takes those done before as well.
+A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. When the network goes away after the first video was saved, the run waits up to ten minutes for it. `--again` takes those done before as well.
+
+When the connection breaks off while a list is read, `list` and `get` go on with the videos that were found, but say so on stderr, end with 1, and with `--json` have `"ok": false` and `"incomplete": true`. The same command again gets the rest.
+
+The command line shares the remembered channels with the window. `--reload` with `list` or `get` reads all of a channel again.
 
 ### For agents
 
@@ -150,7 +154,7 @@ The window follows the Omarchy theme and language. It speaks English and German;
 
 ## Build
 
-Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `sqlite`, `ffmpeg`, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). For the login from Chromium and its relatives also `python-secretstorage`. The first build downloads transcribe.cpp 0.6.0 and checks its hash.
+Needs `cmake`, `pkgconf`, a C++ compiler, Qt 6 (base, declarative, svg, wayland), `sqlite`, `ffmpeg` with its headers, `yt-dlp`, and a JavaScript runtime for yt-dlp (`deno` or `nodejs`). For the login from Chromium and its relatives also `python-secretstorage`. The first build downloads transcribe.cpp 0.6.0 and checks its hash.
 
 ```bash
 bin/build                               # into build/

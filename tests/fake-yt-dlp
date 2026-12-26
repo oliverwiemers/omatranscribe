@@ -6,7 +6,7 @@
 # With a list.jsonl it knows a list too, and any video in that as one like
 # info.json with its own id. "error-ID" and "hang-ID" are for one of them alone,
 # and a "hang-list" file keeps the list from ending. A "list-error" is what goes
-# wrong while it is read.
+# wrong while it is read, and with a "kill-list" file it is killed after it.
 #
 # Whether a login holds is up to "login-error", what it complains about then, and
 # a "warning" file is what it mutters about everything it does.
@@ -27,7 +27,9 @@ if [[ " $* " == *" --lazy-playlist "* ]]; then
     'match($0, /"playlist_webpage_url":"[^"]*"/) { if (++n[substr($0, RSTART, RLENGTH)] <= most) print; next } 1' "$here/list.jsonl" || { echo "ERROR: [youtube:tab] x: No such list" >&2; exit 1; }
   [[ -f "$here/list-error" ]] && cat "$here/list-error" >&2
   [[ -f "$here/hang-list" ]] && sleep 30
-  exit
+  [[ -f "$here/kill-list" ]] && kill -KILL $$
+  grep -qs '^ERROR\|^Traceback' "$here/list-error" && exit 1
+  exit 0
 fi
 if [[ " $* " == *" -J "* ]]; then
   url="${!#}"
