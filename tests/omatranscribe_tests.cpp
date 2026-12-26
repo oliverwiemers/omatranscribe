@@ -26,6 +26,7 @@
 #include <QtTest>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <signal.h>
 #include <sqlite3.h>
 
@@ -45,6 +46,7 @@
 #include "queue.h"
 #include "render.h"
 #include "savedfiles.h"
+#include "sound.h"
 #include "speakernames.h"
 #include "theme.h"
 #include "translator.h"
@@ -91,15 +93,26 @@ QByteArray read(const QString &path) {
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
-// Hands back what it was given, or waits to be cancelled.
+// Up to so many samples of what is left of it.
+std::vector<qint16> samplesOf(Sound &sound, size_t most = size_t(1) << 30, size_t step = 100000) {
+    std::vector<qint16> samples;
+    for (size_t before = 1; before != samples.size() && samples.size() < most;) {
+        before = samples.size();
+        sound.read(&samples, std::min(step, most - before));
+    }
+    return samples;
+}
+
+// Hands back what it was given, or waits to be cancelled. Like the real one it
+// takes in the sound, in small steps.
 class FakeTranscriber : public Transcriber {
 public:
-    Result run(const QString &path, const std::vector<qint16> &pcm, const QString &language, const std::atomic<bool> &cancel,
+    Result run(const QString &path, Sound &sound, const QString &language, const std::atomic<bool> &cancel,
                const Progress &progress) override {
-        samples = pcm.size();
+        samples = samplesOf(sound).size();
         model = QFileInfo(path).fileName();
         hint = language;
-        progress(0.5);
+        progress(qsizetype(samples / 2));
         while (wait && !cancel)
             QThread::msleep(5);
         Result result = answer;
@@ -107,10 +120,10 @@ public:
         return result;
     }
 
-    Voices findSpeakers(const QString &, const std::vector<qint16> &, const std::atomic<bool> &cancel,
-                        const Progress &progress) override {
+    Voices findSpeakers(const QString &, Sound &sound, const std::atomic<bool> &cancel, const Progress &progress) override {
         ++searches;
-        progress(0.5);
+        samplesForVoices = samplesOf(sound).size();
+        progress(qsizetype(samplesForVoices / 2));
         while (waitForVoices && !cancel)
             QThread::msleep(5);
         Voices result = voices;
@@ -124,7 +137,7 @@ public:
     std::atomic<int> searches{0};
     QString model;
     std::atomic<bool> wait{false};
-    std::atomic<size_t> samples{0};
+    std::atomic<size_t> samples{0}, samplesForVoices{0};
     QString hint;
 };
 
@@ -165,6 +178,63 @@ Collection course(const QStringList &ids) {
         collection.add(listed(id, "Video " + id));
     return collection;
 }
+
+// Where a model that has the whole sound would cut it, one piece after another.
+QList<qsizetype> wholeCuts(const std::vector<qint16> &pcm, int pieceSeconds) {
+    constexpr qsizetype window = kSampleRate / 5, step = kSampleRate / 20;
+    const qsizetype size = qsizetype(pcm.size()), piece = qsizetype(pieceSeconds) * kSampleRate;
+    QList<qsizetype> cuts{0};
+    while (size - cuts.last() > piece + piece / 6) {
+        const qsizetype end = cuts.last() + piece;
+        qsizetype best = end;
+        double quietest = std::numeric_limits<double>::max();
+        for (qsizetype start = end - piece / 9; start + window <= end; start += step) {
+            double energy = 0;
+            for (qsizetype i = start; i < start + window; ++i)
+                energy += double(pcm[size_t(i)]) * pcm[size_t(i)];
+            if (energy < quietest) {
+                quietest = energy;
+                best = start + window / 2;
+            }
+        }
+        cuts << best;
+    }
+    return cuts << size;
+}
+
+// The same as the engine does it, with no more in hand than it takes.
+QList<qsizetype> piecewiseCuts(const std::vector<qint16> &pcm, int pieceSeconds) {
+    QList<qsizetype> cuts{0};
+    do {
+        const qsizetype seen = std::min(qsizetype(pcm.size()), cuts.last() + longestPiece(pieceSeconds) + 1);
+        cuts << cuts.last() + nextPiece({pcm.begin() + cuts.last(), pcm.begin() + seen}, pieceSeconds);
+    } while (cuts.last() < qsizetype(pcm.size()));
+    return cuts;
+}
+
+// Half an hour, much more than is loaded ahead.
+constexpr size_t kLong = size_t(1800) * kSampleRate;
+
+// A file that holds nothing but samples, and ffmpegs that make something of it.
+struct Recording {
+    QTemporaryDir dir;
+    QString path = dir.filePath("sound");
+    std::vector<qint16> samples;
+
+    explicit Recording(size_t size) : samples(size) {
+        for (size_t i = 0; i < size; ++i)
+            samples[i] = qint16(i * 31 + i / 65536);
+        write(path, QByteArray(reinterpret_cast<const char *>(samples.data()), qsizetype(size * sizeof(qint16))));
+    }
+    // Its fifth argument is the file. It counts its runs.
+    QString ffmpeg(const QByteArray &script) const {
+        const QString program = dir.filePath("ffmpeg");
+        write(program, "#!/bin/bash\necho x >> \"$0.runs\"\n" + script + '\n');
+        QFile::setPermissions(program, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        return program;
+    }
+    int count(const QString &what) const { return lines(dir.filePath("ffmpeg." + what)); }
+};
 
 const VideoInfo kTalk{"x", "Say \"hi\": a talk", "Kanal", "https://e.org/x", "2026-12-01", "de", 3723000, 0,
                       {{0, "Start"}, {10000, "Nobody speaks"}, {20000, "End"}}};
@@ -269,6 +339,13 @@ struct Studio {
         return running;
     }
 };
+
+// A job on this recording with such an ffmpeg.
+std::unique_ptr<Job> jobOn(Studio &studio, const Recording &recording, const QByteArray &script) {
+    studio.tools.ffmpeg = recording.ffmpeg(script);
+    studio.touch("sound.wav", read(recording.path));
+    return studio.job();
+}
 
 // A home with browsers in it, for as long as this lives.
 struct Browsers {
@@ -890,7 +967,7 @@ private slots:
         std::vector<qint16> pcm(size_t(600) * kSampleRate);
         for (size_t i = 0; i < pcm.size(); ++i)
             pcm[i] = i % (25 * kSampleRate) < kSampleRate / 2 ? 0 : (i % 2 ? 9000 : -9000);
-        const QList<qsizetype> cuts = quietCuts(pcm, 180);
+        const QList<qsizetype> cuts = piecewiseCuts(pcm, 180);
         QCOMPARE(cuts.first(), 0);
         QCOMPARE(cuts.last(), qsizetype(pcm.size()));
         QCOMPARE(cuts.size(), 5);
@@ -900,8 +977,157 @@ private slots:
         }
         // A short rest isn't left on its own.
         pcm.resize(size_t(200) * kSampleRate);
-        QCOMPARE(quietCuts(pcm, 180), (QList<qsizetype>{0, 200 * kSampleRate}));
-        QCOMPARE(quietCuts({}, 180), (QList<qsizetype>{0, 0}));
+        QCOMPARE(piecewiseCuts(pcm, 180), (QList<qsizetype>{0, 200 * kSampleRate}));
+        QCOMPARE(piecewiseCuts({}, 180), (QList<qsizetype>{0, 0}));
+    }
+
+    void cutsAreThoseOfTheWhole() {
+        // Whoever sees only a little ahead cuts where one who has it all would.
+        // Around the lengths at which there is one piece more, too.
+        std::vector<qint16> pcm(size_t(100) * kSampleRate);
+        quint32 noise = 1;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            noise = noise * 1664525 + 1013904223;
+            pcm[i] = qint16(int(noise >> 16) % (1 + int(i / 3000 * 7919 % 5000)));
+        }
+        const qsizetype longest = longestPiece(9);
+        QCOMPARE(longest, qsizetype(9 * kSampleRate + 9 * kSampleRate / 6));
+        for (const qsizetype size : {qsizetype(1), longest - 1, longest, longest + 1, 2 * longest, 5 * longest + 7, qsizetype(pcm.size())}) {
+            const std::vector<qint16> part(pcm.begin(), pcm.begin() + size);
+            QCOMPARE(piecewiseCuts(part, 9), wholeCuts(part, 9));
+        }
+        QVERIFY(piecewiseCuts(pcm, 9).size() > 10);
+    }
+
+    void soundIsReadWhileItComes() {
+        Recording recording(kLong);
+        Sound sound(recording.ffmpeg("cat \"$5\"; echo x >> \"$0.done\""), recording.path, 0);
+        sound.open();
+        QVERIFY(sound.error().isEmpty());
+        // Far more than it loads ahead, so ffmpeg can't be done with it.
+        QVERIFY(!QTest::qWaitFor([&] { return recording.count("done") > 0; }, 500));
+        QVERIFY(samplesOf(sound, size_t(1) << 30, 77777) == recording.samples);
+        QVERIFY(sound.error().isEmpty());
+        QCOMPARE(recording.count("done"), 1);
+        // From the beginning again, and given up halfway.
+        sound.open();
+        QVERIFY(samplesOf(sound, 50000) == std::vector<qint16>(recording.samples.begin(), recording.samples.begin() + 50000));
+        sound.open();
+        QVERIFY(samplesOf(sound) == recording.samples);
+        QCOMPARE(recording.count("runs"), 3);
+    }
+
+    void shortSoundIsReadOnce() {
+        for (const size_t size : {size_t(0), size_t(320), size_t(210) * kSampleRate}) {
+            Recording recording(size);
+            Sound sound(recording.ffmpeg("cat \"$5\""), recording.path, 0);
+            for (int time = 0; time < 2; ++time) {
+                sound.open();
+                QVERIFY(samplesOf(sound) == recording.samples);
+                QVERIFY(sound.error().isEmpty());
+                QCOMPARE(sound.fraction(qsizetype(size)), 1.0);
+                sound.close();
+            }
+            QCOMPARE(recording.count("runs"), 1);
+        }
+    }
+
+    void soundThatBreaksOffSaysSo() {
+        const auto problem = [](Recording &recording, const QByteArray &script) {
+            Sound sound(recording.ffmpeg(script), recording.path, 0);
+            sound.open();
+            samplesOf(sound);
+            return sound.error();
+        };
+        Recording recording(kLong);
+        QCOMPARE(problem(recording, "head -c 9000000 \"$5\"; echo first >&2; echo 'No space left' >&2; exit 1"), QString("No space left"));
+        QCOMPARE(problem(recording, "exit 3"), QString("ffmpeg: exit code 3"));
+        QVERIFY(problem(recording, "head -c 9000000 \"$5\"; kill -KILL $$").startsWith("ffmpeg: "));
+        // Damaged, but all of it was read; and more complaints than a pipe holds.
+        QCOMPARE(problem(recording, "head -c 300000 /dev/zero >&2; cat \"$5\""), QString());
+
+        // These ffmpeg is content with.
+        QCOMPARE(problem(recording, "head -c 9000000 \"$5\"; truncate -s 9000000 \"$5\""), QString("The file has changed in the meantime."));
+        Sound unreadable(recording.ffmpeg("echo 'Error during demuxing' >&2"), "/proc/self/mem", 0);
+        unreadable.open();
+        QVERIFY(samplesOf(unreadable).empty());
+        QVERIFY(!unreadable.error().isEmpty());
+
+        Sound missing(recording.dir.filePath("nothing"), recording.path, 0);
+        missing.open();
+        QVERIFY(samplesOf(missing).empty());
+        QVERIFY(!missing.error().isEmpty());
+    }
+
+    void soundIsStillThereWhenTheFileIsMoved() {
+        Recording recording(kLong);
+        Sound sound(recording.ffmpeg("cat \"$5\""), recording.path, 0);
+        sound.open();
+        QVERIFY(samplesOf(sound) == recording.samples);
+        QVERIFY(QFile::rename(recording.path, recording.path + ".moved"));
+        QVERIFY(write(recording.path, "another"));
+        sound.open();
+        QVERIFY(samplesOf(sound) == recording.samples);
+        QVERIFY(sound.error().isEmpty());
+        // Other sound at the second time belongs to other words.
+        QVERIFY(QFile::resize(recording.path + ".moved", 4000000));
+        sound.open();
+        samplesOf(sound);
+        QVERIFY(!sound.error().isEmpty());
+    }
+
+    void soundStopsAtOnce() {
+        // ffmpeg says nothing, waits in the middle, or waits for the reader;
+        // and is one that ignores being asked.
+        for (const QByteArray script : {"sleep 60", "head -c 300000 \"$5\"; sleep 60", "cat \"$5\""}) {
+            Recording recording(kLong);
+            Sound sound(recording.ffmpeg("trap '' INT TERM; echo $$ > \"$0.pid\"\n" + script), recording.path, 0);
+            std::atomic<bool> through{false};
+            std::unique_ptr<QThread> reader(QThread::create([&] {
+                sound.open();
+                std::vector<qint16> samples;
+                if (!script.startsWith("cat"))
+                    samples = samplesOf(sound);
+                through = true;
+            }));
+            reader->start();
+            const QString pid = recording.dir.filePath("ffmpeg.pid");
+            QTRY_VERIFY(read(pid).endsWith('\n'));
+            const pid_t number = read(pid).trimmed().toInt();
+            QVERIFY(number > 0);
+            QCOMPARE(::kill(number, 0), 0);
+            QTRY_COMPARE(bool(through), script.startsWith("cat"));
+            sound.stop();
+            QVERIFY(reader->wait(5000));
+            sound.close();
+            QVERIFY(::kill(number, 0) != 0);
+            sound.open(); // for good
+            QVERIFY(samplesOf(sound).empty());
+            QCOMPARE(recording.count("runs"), 1);
+        }
+    }
+
+    void soundTellsHowFarItIs() {
+        const qint64 length = qint64(kLong) * 1000 / kSampleRate;
+        // Right, unknown, far too short, and far too long.
+        for (const qint64 claimed : {length, qint64(0), qint64(1000), length * 20}) {
+            Recording recording(kLong);
+            Sound sound(recording.ffmpeg("exec dd if=\"$5\" bs=64k status=none"), recording.path, claimed);
+            for (int time = 0; time < 2; ++time) {
+                sound.open();
+                qsizetype done = 0;
+                std::vector<qint16> samples;
+                do {
+                    samples.clear();
+                    sound.read(&samples, 30 * kSampleRate);
+                    done += qsizetype(samples.size());
+                    const double fraction = sound.fraction(done), right = double(done) / double(kLong);
+                    QVERIFY2(fraction <= 1 && std::abs(fraction - right) < 0.1,
+                             qPrintable(QString("%1 instead of %2, claimed %3").arg(fraction).arg(right).arg(claimed)));
+                } while (!samples.empty());
+                QCOMPARE(sound.fraction(done), 1.0);
+            }
+        }
     }
 
     void downloadsAskForTheRightStreams() {
@@ -2616,6 +2842,69 @@ private slots:
         QVERIFY(!QFile::exists(studio.saved(".md")));
     }
 
+    void jobMakesNoHalfTranscript() {
+        Studio studio;
+        Recording recording(size_t(600) * kSampleRate);
+        auto job = jobOn(studio, recording, "head -c 9000000 \"$5\"; echo 'Disk on fire' >&2; exit 1");
+        job->start(studio.options());
+        QTRY_VERIFY_WITH_TIMEOUT(!job->running(), 10000);
+        QCOMPARE(job->stage(), Job::Failed);
+        QCOMPARE(job->failure(), QString("Reading the sound failed: Disk on fire"));
+        QCOMPARE(int(studio.transcriber.searches), 0);
+        QVERIFY(!QFile::exists(studio.saved(".md")));
+
+        // What can't be read at all doesn't bother the model.
+        studio.transcriber.model.clear();
+        job = jobOn(studio, recording, "echo 'Permission denied' >&2; exit 1");
+        job->start(studio.options());
+        QTRY_VERIFY_WITH_TIMEOUT(!job->running(), 10000);
+        QCOMPARE(job->failure(), QString("Reading the sound failed: Permission denied"));
+        QCOMPARE(studio.transcriber.model, QString());
+    }
+
+    void jobReadsLongSoundAgainForTheSpeakers() {
+        Studio studio;
+        studio.transcriber.voices.turns = {{0, 2000, 1}, {2000, 4000, 2}};
+        Recording recording(size_t(600) * kSampleRate);
+        auto job = jobOn(studio, recording, "cat \"$5\"");
+        job->start(studio.options());
+        QTRY_VERIFY_WITH_TIMEOUT(!job->running(), 10000);
+        QCOMPARE(job->stage(), Job::Done);
+        QCOMPARE(size_t(studio.transcriber.samples), recording.samples.size());
+        QCOMPARE(size_t(studio.transcriber.samplesForVoices), recording.samples.size());
+        QCOMPARE(job->transcript().segments.last().speaker, 2);
+        QCOMPARE(recording.count("runs"), 2);
+
+        // If that fails, the text is worth having all the same.
+        job = jobOn(studio, recording, "head -c 9000000 \"$5\"; (( $(wc -l < \"$0.runs\") == 3 )) && tail -c +9000001 \"$5\"");
+        job->start(studio.options());
+        QTRY_VERIFY_WITH_TIMEOUT(!job->running(), 10000);
+        QCOMPARE(job->stage(), Job::Done);
+        QCOMPARE(job->warnings(), (QStringList{"The speakers couldn't be told apart: ffmpeg: exit code 1"}));
+        QCOMPARE(job->transcript().segments.last().speaker, 0);
+        QVERIFY(QFile::exists(studio.saved(" (2).md")));
+    }
+
+    void jobStopsWhileReadingTheSound() {
+        for (const QByteArray script : {"sleep 60", "head -c 300000 \"$5\"; sleep 60"}) {
+            Studio studio;
+            Recording recording(size_t(600) * kSampleRate);
+            auto job = jobOn(studio, recording, "echo $$ > \"$0.pid\"\n" + script);
+            job->start(studio.options());
+            QTRY_COMPARE_WITH_TIMEOUT(job->stage(), script.startsWith("sleep") ? Job::Preparing : Job::Transcribing, 10000);
+            const QString pid = recording.dir.filePath("ffmpeg.pid");
+            QTRY_VERIFY(read(pid).endsWith('\n'));
+            job->cancel();
+            QTRY_VERIFY_WITH_TIMEOUT(!job->running(), 5000);
+            QCOMPARE(job->stage(), Job::Cancelled);
+            QVERIFY(::kill(read(pid).trimmed().toInt(), 0) != 0);
+            // And one that is just dropped.
+            job->start(studio.options());
+            QTRY_COMPARE_WITH_TIMEOUT(recording.count("runs"), 2, 10000);
+            job.reset();
+        }
+    }
+
     void jobNamesTheModelThatKnowsTheLanguage() {
         Studio studio;
         studio.transcriber.answer = {{}, "unsupported", false, true};
@@ -2912,10 +3201,11 @@ private slots:
         QVERIFY(write(dir.filePath("broken.gguf"), "not a model"));
         EngineTranscriber engine;
         const std::atomic<bool> cancel{false};
-        const auto result = engine.run(dir.filePath("broken.gguf"), std::vector<qint16>(kSampleRate), "de", cancel, [](double) {});
+        Sound sound("ffmpeg", dir.filePath("broken.gguf"), 0);
+        const auto result = engine.run(dir.filePath("broken.gguf"), sound, "de", cancel, [](qsizetype) {});
         QVERIFY(!result.error.isEmpty());
         QVERIFY(!result.cancelled);
-        const auto voices = engine.findSpeakers(dir.filePath("broken.gguf"), std::vector<qint16>(kSampleRate), cancel, [](double) {});
+        const auto voices = engine.findSpeakers(dir.filePath("broken.gguf"), sound, cancel, [](qsizetype) {});
         QVERIFY(!voices.error.isEmpty() && !voices.cancelled);
     }
 

@@ -185,6 +185,7 @@
   "That isn't a link, and there is no file of that name.": "Das ist kein Link, und eine Datei mit diesem Namen gibt es nicht.",
   "The desktop's file dialog isn't available.": "Der Dateidialog des Desktops ist nicht verfügbar.",
   "The downloaded speech model is damaged. Please try again.": "Das geladene Sprachmodell ist beschädigt. Bitte versuche es noch einmal.",
+  "The file has changed in the meantime.": "Die Datei hat sich inzwischen geändert.",
   "The first %1": "Die ersten %1",
   "The login from %1 couldn't be checked: %2": "Die Anmeldung aus %1 ließ sich nicht prüfen: %2",
   "The login from %1 couldn't be read.": "Die Anmeldung aus %1 ließ sich nicht lesen.",
