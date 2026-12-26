@@ -1128,6 +1128,15 @@ private slots:
                 QCOMPARE(sound.fraction(done), 1.0);
             }
         }
+        // All of it is here and ffmpeg has ended, but its last words are awaited,
+        // so nothing can be learned from the process anymore.
+        const Recording recording(kLong);
+        Sound sound(recording.ffmpeg("sleep 1 >/dev/null & exec dd if=\"$5\" bs=64k status=none"), recording.path, length);
+        sound.open();
+        std::vector<qint16> samples;
+        sound.read(&samples, kLong);
+        QCOMPARE(samples.size(), kLong);
+        QCOMPARE(sound.fraction(qsizetype(kLong)), 1.0);
     }
 
     void downloadsAskForTheRightStreams() {

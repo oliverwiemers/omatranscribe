@@ -48,7 +48,7 @@ private:
     QString launch(int *out, int *errors);
     void load(int out, int errors);
     // Waits until there is room for them, or nobody wants them.
-    void queue(std::vector<qint16> samples);
+    void queue(std::vector<qint16> samples, bool last);
     QString fileProblem(bool complained);
     double guessedTotal() const;
     bool halted() const { return m_stopped || m_closing; }
@@ -67,6 +67,7 @@ private:
     qsizetype m_loaded = 0;           // samples that came from ffmpeg
     qsizetype m_total = -1;           // samples there are, once it was read
     pid_t m_pid = 0;
+    bool m_allLoaded = false; // ffmpeg may still be on its way out
     bool m_ended = false, m_closing = false, m_stopped = false;
     QString m_error;
 };

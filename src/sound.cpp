@@ -39,7 +39,7 @@ void Sound::open() {
         return;
     m_blocks.clear();
     m_loaded = 0;
-    m_ended = false;
+    m_ended = m_allLoaded = false;
     m_error.clear();
     // If it can't be opened, ffmpeg will say why.
     if (!m_file.isOpen() && m_file.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
@@ -136,8 +136,7 @@ void Sound::load(int out, int errors) {
             if (filled < blockBytes && pipes[0].fd >= 0)
                 continue;
             block.resize(filled / sizeof(qint16));
-            if (!block.empty())
-                queue(std::move(block));
+            queue(std::move(block), pipes[0].fd < 0);
             block = std::vector<qint16>(kBlock);
             filled = 0;
         }
@@ -172,13 +171,15 @@ void Sound::load(int out, int errors) {
     m_moved.notify_all();
 }
 
-void Sound::queue(std::vector<qint16> samples) {
+void Sound::queue(std::vector<qint16> samples, bool last) {
     std::unique_lock lock(m_mutex);
     m_moved.wait(lock, [this] { return halted() || m_blocks.size() - m_block < kBlocksAhead; });
     if (halted())
         return;
     m_loaded += qsizetype(samples.size());
-    m_blocks.push_back(std::move(samples));
+    m_allLoaded = last;
+    if (!samples.empty())
+        m_blocks.push_back(std::move(samples));
     m_moved.notify_all();
 }
 
@@ -235,13 +236,13 @@ QString Sound::error() const {
 
 double Sound::fraction(qsizetype samples) const {
     const std::lock_guard lock(m_mutex);
-    double total = double(m_ended ? m_loaded : m_total);
+    double total = double(m_allLoaded ? m_loaded : m_total);
     if (total < 0) {
         total = double(m_durationMs) * kSampleRate / 1000;
         // Recordings from a browser don't know how long they are, and one that
         // was cut off still says how long it was.
         const double guessed = guessedTotal();
-        if (total <= double(m_loaded) || (guessed > 0 && total > 2 * guessed))
+        if (total < double(m_loaded) || (guessed > 0 && total > 2 * guessed))
             total = guessed;
         if (total <= 0)
             return -1;
