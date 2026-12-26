@@ -88,6 +88,10 @@ bool VideoList::isBefore(int place, int other) const {
     return m_finished == Last && done != otherDone ? otherDone : place < other;
 }
 
+bool VideoList::isShown(int place) const {
+    return std::binary_search(m_rows.begin(), m_rows.end(), place, [this](int a, int b) { return isBefore(a, b); });
+}
+
 void VideoList::arrange() {
     QList<int> rows;
     for (int place = 0; place < m_entries.size(); ++place)
@@ -204,24 +208,19 @@ void VideoList::grow(const Collection &collection) {
     emit totalsChanged();
 }
 
-void VideoList::compare(const Collection &collection, const JobOptions &options, History *history) {
+void VideoList::compare(const Collection &collection, const JobOptions &options, const SavedFiles &files, const History *history) {
     // With nothing picked, nothing can be said about it.
     if (!options.wantsAnything())
         return;
-    JobOptions here = options;
-    here.outputDirectory = SavedFiles::folderFor(options.outputDirectory, collection);
-    const SavedFiles files(here.outputDirectory);
-    if (history)
-        history->learn(files);
     for (int place = 0; place < m_entries.size(); ++place) {
         Entry &entry = m_entries[place];
         const ListedVideo &video = collection.videos[place];
         entry.speakers = files.speakers(video);
         const History::Entry *before = history ? history->find(video) : nullptr;
         entry.kinds = before ? before->kinds : files.kinds(video);
-        const State state = !files.missing(here, video).wantsAnything() ? There
+        const State state = !files.missing(options, video).wantsAnything() ? There
             : !video.canGet(bool(options.login))                        ? Unavailable
-            : before && before->covers(here, video)                     ? Before
+            : before && before->covers(options, video)                  ? Before
                                                                         : Open;
         entry.file = state == Before ? before->present().values().value(0) : QString();
         if (state == entry.state || (entry.state == Failed && entry.canTick() && (state == Open || state == Before)))
@@ -255,6 +254,10 @@ void VideoList::setState(int place, State state, const QString &note) {
     if (place < 0 || place >= m_entries.size())
         return;
     Entry &entry = m_entries[place];
+    // Who goes on with a list skips what is There, which may be thousands. What
+    // follows looks at the whole list, so not for each of those.
+    if (entry.state == state && entry.note == note && !(entry.ticked && state == There) && isShown(place) == matches(entry))
+        return;
     entry.state = state;
     entry.note = note;
     // One that failed stays ticked, to be tried again with the next start.

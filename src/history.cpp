@@ -88,6 +88,16 @@ void History::refresh() {
     ++m_revision;
 }
 
+void History::takeOver(History &&copy) {
+    // Whatever either has added is in the file, so the one that is further on in
+    // that lacks nothing but what comes after.
+    const int revision = std::max(m_revision, copy.m_revision) + 1;
+    if (copy.m_read > m_read)
+        *this = std::move(copy);
+    m_revision = revision;
+    refresh();
+}
+
 void History::read(const QByteArray &line) {
     const QJsonObject from = QJsonDocument::fromJson(line).object();
     if (const QString folder = from.value("looked_through").toString(); !folder.isEmpty())
@@ -180,7 +190,7 @@ void History::learn(const SavedFiles &files) {
     append(lines);
 }
 
-void History::learnFrom(const QString &folder) {
+void History::learnFrom(const QString &folder, const std::atomic<bool> *cancel) {
     refresh();
     if (m_folders.contains(folder) || !QDir(folder).exists())
         return;
@@ -189,7 +199,11 @@ void History::learnFrom(const QString &folder) {
     for (int depth = 0; depth < 3; ++depth) {
         QStringList below;
         for (const QString &each : std::as_const(level)) {
-            learn(SavedFiles(each));
+            const SavedFiles files(each, cancel);
+            // Some of a folder may be its older files, so it is all or nothing.
+            if (cancel && *cancel)
+                return;
+            learn(files);
             for (const QFileInfo &inside : QDir(each).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
                 below << inside.filePath();
         }

@@ -19,16 +19,22 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <cmath>
+#include <fcntl.h>
 #include <filesystem>
 #include <limits>
 #include <signal.h>
 #include <sqlite3.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 #include "audio.h"
 #include "backend.h"
@@ -177,6 +183,14 @@ Collection course(const QStringList &ids) {
     for (const QString &id : ids)
         collection.add(listed(id, "Video " + id));
     return collection;
+}
+
+// Has the list tell what of it is there, or was done before.
+void lookFor(VideoList &list, const Collection &collection, const JobOptions &options, History *history = nullptr) {
+    const SavedFiles files(SavedFiles::folderFor(options.outputDirectory, collection));
+    if (history)
+        history->learn(files);
+    list.compare(collection, options, files, history);
 }
 
 // Where a model that has the whole sound would cut it, one piece after another.
@@ -338,6 +352,32 @@ struct Studio {
             qWarning("the job never ended");
         return running;
     }
+};
+
+// A transcript of one of the videos in a list, as far as anyone looks into it.
+bool transcribed(const QString &folder, const QString &id) {
+    return QDir().mkpath(folder)
+        && write(folder + "/Video " + id + " [" + id + "].md",
+                 "---\ntitle: \"Video " + id.toUtf8() + "\"\nurl: \"https://www.youtube.com/watch?v=" + id.toUtf8() + "\"\n---\n");
+}
+
+// Holds up whoever opens a file, for as long as wanted: the kernel has them wait
+// until the lease on it is given back, or for 45 seconds.
+class Brake {
+public:
+    explicit Brake(const QString &path) : m_file(::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC)) {
+        signal(SIGIO, SIG_IGN); // which tells that someone waits
+        m_works = fcntl(m_file, F_SETLEASE, F_WRLCK) == 0;
+    }
+    ~Brake() { ::close(m_file); }
+    // Not every file system has leases.
+    bool works() const { return m_works; }
+    bool holds() const { return fcntl(m_file, F_GETLEASE) != F_WRLCK; }
+    void release() const { fcntl(m_file, F_SETLEASE, F_UNLCK); }
+
+private:
+    int m_file;
+    bool m_works;
 };
 
 // A job on this recording with such an ffmpeg.
@@ -688,6 +728,84 @@ private slots:
         QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "video"}]})", path).problem, Probe::Silent);
         QCOMPARE(readFileProbe("{}", path).problem, Probe::Unreadable);
         QCOMPARE(readFileProbe(R"({"streams": [{"codec_type": "audio"}]})", "/nowhere.wav").problem, Probe::Unreadable);
+    }
+
+    void filesAreReadAsFfprobeReadsThem() {
+        const Studio studio;
+        const auto path = [&](const QString &name) { return studio.dir.filePath("own/" + name); };
+        const QByteArray sound = read(studio.record("sound.wav"));
+        QVERIFY(write(path("notes.txt"), ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=257\ntitle=Anfang  \u00e4\n"
+                                         "[CHAPTER]\nTIMEBASE=1/1000\nSTART=257\nEND=500\n"
+                                         "[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1001\ntitle=Ende\n"));
+        const auto convert = [&](const QStringList &arguments, const QString &name) {
+            return QProcess::execute("ffmpeg", QStringList{"-v", "error", "-y"} + arguments + QStringList{path(name)}) == 0;
+        };
+        QVERIFY(convert({"-i", path("sound.wav"), "-i", path("notes.txt"), "-map_metadata", "1", "-c:a", "flac"}, "chapters.mka"));
+        QVERIFY(convert({"-i", path("sound.wav"), "-t", "0.7", "-c:a", "aac"}, "sound.m4a"));
+        QVERIFY(convert({"-f", "lavfi", "-i", "color=s=64x64:d=0.3", "-c:v", "mpeg4"}, "silent.mp4"));
+        const QByteArray m4a = read(path("sound.m4a"));
+        QVERIFY(write(path("cut.m4a"), m4a.left(m4a.size() / 2)) && write(path("cut.wav"), sound.left(sound.size() / 2)));
+        QVERIFY(write(path("misnamed.mp3"), m4a) && write(path("empty.mp3"), "") && write(path("words.mp3"), "nothing"));
+        // It says it is GSM in stereo, which there is no decoder for.
+        QVERIFY(write(path("wrong.wav"), QByteArray(sound).replace(20, 4, QByteArray("\x31\0\2\0", 4))));
+
+        const std::atomic<bool> goOn{false}, cancelled{true};
+        QHash<QString, Probe> files;
+        for (const QString &name : QDir(path("")).entryList(QDir::Files) + QStringList{"missing.mp3"}) {
+            QProcess ffprobe;
+            ffprobe.start("ffprobe", ffprobeArguments(path(name)));
+            QVERIFY(ffprobe.waitForFinished());
+            const Probe theirs = readFileProbe(ffprobe.readAllStandardOutput(), path(name)), ours = readFile(path(name), goOn);
+            const auto all = [](const Probe &probe) {
+                QStringList text{QString::number(probe.problem), probe.video.id, probe.video.title, probe.video.url, QString::number(probe.video.durationMs)};
+                for (const Chapter &chapter : probe.video.chapters)
+                    text << QString::number(chapter.startMs) + ' ' + chapter.title;
+                return text;
+            };
+            QCOMPARE(all(ours), all(theirs));
+            files[name] = ours;
+        }
+        QCOMPARE(files["sound.wav"].problem, Probe::None);
+        QCOMPARE(files["sound.wav"].video.durationMs, 1000);
+        QCOMPARE(files["chapters.mka"].video.chapters.size(), 2);
+        QCOMPARE(files["chapters.mka"].video.chapters[1].startMs, 500);
+        QCOMPARE(files["misnamed.mp3"].problem, Probe::None);
+        QCOMPARE(files["silent.mp4"].problem, Probe::Silent);
+        for (const char *name : {"cut.m4a", "empty.mp3", "words.mp3", "wrong.wav", "missing.mp3"})
+            QCOMPARE(files[name].problem, Probe::Unreadable);
+        QCOMPARE(readFile(path("sound.wav"), cancelled).problem, Probe::Unreadable);
+    }
+
+    void filesLeadNowhereElse() {
+        const Studio studio;
+        const auto path = [&](const QString &name) { return studio.dir.filePath("own/" + name); };
+        const QByteArray sound = read(studio.record("sound.wav"));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QByteArray site = "http://127.0.0.1:" + QByteArray::number(server.serverPort()) + '/';
+        const QByteArray list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n%1\n#EXT-X-ENDLIST\n";
+        QVERIFY(write(path("here.m3u8"), QByteArray(list).replace("%1", "sound.wav")));
+        QVERIFY(write(path("web.m3u8"), QByteArray(list).replace("%1", site + "a.ts")));
+        QVERIFY(write(path("web.mp3"), QByteArray(list).replace("%1", site + "b.ts")));
+        QVERIFY(write(path("joined.wav"), "ffconcat version 1.0\nfile sound.wav\n"));
+        QVERIFY(write(path("locked.wav"), sound) && QFile::setPermissions(path("locked.wav"), {}));
+        // Neither of these ever ends.
+        QCOMPARE(::mkfifo(path("pipe.wav").toUtf8(), 0600), 0);
+        QVERIFY(QFile::link("/dev/zero", path("zero.wav")));
+
+        const QStringList names{"here.m3u8", "web.m3u8", "web.mp3", "joined.wav", "locked.wav", "pipe.wav", "zero.wav", "sound.wav"};
+        QStringList paths;
+        for (const QString &name : names)
+            paths << path(name);
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.startFiles(paths);
+        QTRY_COMPARE(ended.count(), 1);
+        QCOMPARE(reader.collection().videos.size(), names.size());
+        for (const ListedVideo &file : reader.collection().videos)
+            QCOMPARE(file.obstacle, file.url == paths.last() ? ListedVideo::None : ListedVideo::Silent);
+        QVERIFY(!server.waitForNewConnection(0));
+        QCOMPARE(contentId(path("pipe.wav")), QString());
     }
 
     void probeReadsAVideo() {
@@ -1187,6 +1305,31 @@ private slots:
         QVERIFY(!ytDlpIsStuck("WARNING: HTTP Error 429, retrying\nERROR: [youtube] x: Video unavailable"));
     }
 
+    void ytDlpSaysWhenNobodyAnswers() {
+        QVERIFY(ytDlpIsOffline("ERROR: [youtube] x: Failed to resolve 'www.youtube.com' ([Errno -3] Temporary failure in name resolution)"));
+        QVERIFY(ytDlpIsOffline("ERROR: \r[download] Got error: Failed to establish a new connection: [Errno 111] Connection refused. Giving up after 10 retries"));
+        QVERIFY(ytDlpIsOffline("ERROR: [youtube] x: 'Connection to www.youtube.com timed out. (connect timeout=10.0)'"));
+        QVERIFY(ytDlpIsOffline("ERROR: [generic] Unable to download webpage: ConnectionResetError(104, 'Connection reset by peer')"));
+        // Somebody did, and said no.
+        QVERIFY(!ytDlpIsOffline("ERROR: [youtube] x: Unable to download API page: HTTP Error 429: Too Many Requests"));
+        QVERIFY(!ytDlpIsOffline("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot. Use --cookies"));
+        QVERIFY(!ytDlpIsOffline("ERROR: unable to write data: [Errno 28] No space left on device"));
+        QVERIFY(!ytDlpIsOffline("WARNING: Connection refused. Retrying (1/3)...\nERROR: [youtube] x: Video unavailable"));
+    }
+
+    void ytDlpWaitsBetweenItsTries() {
+        const QString always = ytDlpBasics().join(' ');
+        QVERIFY(always.contains("--retry-sleep extractor:exp=") && always.contains("--socket-timeout "));
+        const auto arguments = [](bool inPieces) { return Job::downloadArguments({}, "x", "/w", "/i", inPieces).join(' '); };
+        QVERIFY(arguments(false).contains("--retry-sleep http:exp="));
+        // It would wait for each piece anew, and never get to say what is wrong.
+        QVERIFY(!arguments(true).contains("http:exp="));
+        QVERIFY(!readProbe("{\"id\": \"x\"}").inPieces);
+        QVERIFY(!readProbe("{\"id\": \"x\", \"protocol\": \"https+https\"}").inPieces);
+        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"m3u8_native\"}").inPieces);
+        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"https+http_dash_segments\"}").inPieces);
+    }
+
     void browsersWithALoginAreFound() {
         const Browsers browsers;
         QVERIFY(findLogins().isEmpty());
@@ -1606,6 +1749,112 @@ private slots:
         QVERIFY(reader.failure().isEmpty());
     }
 
+    void readerTellsWhatIsMissing() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        CollectionReader reader(studio.tools.ytDlp);
+        const auto gap = [&](const QByteArray &errors, int most = 0) {
+            studio.touch("list-error", errors);
+            QSignalSpy ended(&reader, &CollectionReader::ended);
+            reader.start("https://www.youtube.com/playlist?list=PL1", {}, most);
+            if (!ended.wait(5000) || !reader.failure().isEmpty())
+                return QString("it didn't end, or failed");
+            return reader.gap();
+        };
+        const QByteArray lacksTab = "ERROR: [youtube:tab] @kanal: This channel does not have a streams tab\n";
+        const QByteArray again = "WARNING: [youtube:tab] Incomplete data received. Retrying (1/3)...\n"
+                                 "WARNING: [youtube:tab] Unable to download API page: timed out. Retrying (2/3)...\n";
+        QCOMPARE(gap({}), QString());
+        QCOMPARE(gap(lacksTab), QString());
+        QCOMPARE(gap(again), QString()); // the next try got it
+        // As yt-dlp says it of a page after the first. Other tabs can still do well.
+        QCOMPARE(gap("ERROR: UC1 page 21: Unable to download API page: timed out\n" + lacksTab), QString("UC1 page 21: Unable to download API page: timed out"));
+        // This one doesn't even make it fail.
+        QCOMPARE(gap("WARNING: [youtube:tab] Incomplete data received. Giving up after 3 retries\n"),
+                 QString("Incomplete data received. Giving up after 3 retries"));
+        QCOMPARE(gap("Traceback (most recent call last):\n  File \"x\", line 1\nKeyError: 'x'\n"), QString("KeyError: 'x'"));
+        QVERIFY(!gap(lacksTab + "Traceback (most recent call last):\nKeyError: 'x'\n").isEmpty());
+        // Whoever has as many as were asked for lacks nothing.
+        QCOMPARE(gap("ERROR: UC1 page 21: Unable to download API page: timed out\n", 3), QString());
+        QVERIFY(!gap("ERROR: UC1 page 21: Unable to download API page: timed out\n", 4).isEmpty());
+        studio.touch("kill-list");
+        for (const QByteArray &errors : {QByteArray(), lacksTab, again})
+            QCOMPARE(gap(errors), QString("yt-dlp ended before it was done."));
+        // Nor does who stops it.
+        studio.touch("hang-list");
+        reader.start("https://www.youtube.com/playlist?list=PL1");
+        QTRY_COMPARE(reader.collection().videos.size(), 3);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.stop();
+        QVERIFY(ended.wait(5000));
+        QVERIFY(reader.gap().isEmpty() && reader.failure().isEmpty());
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-list")));
+
+        // Without any videos it is what went wrong, not that there are none.
+        studio.touch("list.jsonl");
+        studio.touch("list-error");
+        reader.start("https://e.org");
+        QVERIFY(ended.wait(5000));
+        QCOMPARE(reader.failure(), QString("yt-dlp ended before it was done."));
+        CollectionReader without("/nowhere/yt-dlp");
+        QSignalSpy gaveUp(&without, &CollectionReader::ended);
+        without.start("https://e.org");
+        QTRY_COMPARE(gaveUp.count(), 1);
+        QVERIFY2(!without.failure().isEmpty() && !without.failure().contains("no videos"), qPrintable(without.failure()));
+    }
+
+    void incompleteListsAreNotKept() {
+        Studio studio;
+        const KnownLists lists(studio.dir.filePath("lists"));
+        const QString link = "https://www.youtube.com/@kanal";
+        const auto channel = [&](int first, int last) {
+            QByteArray lines;
+            for (int i = last; i >= first; --i)
+                lines += listed("v" + QString::number(i), "Video", onTab("videos"));
+            studio.touch("list.jsonl", lines);
+        };
+        CollectionReader reader(studio.tools.ytDlp);
+        const auto reads = [&](bool anew = false) {
+            QSignalSpy ended(&reader, &CollectionReader::ended);
+            reader.startWhole(link, {}, &lists, anew);
+            return ended.wait(5000) ? int(reader.collection().videos.size()) : -1;
+        };
+        const auto kept = [&] {
+            Collection found;
+            QDateTime whole;
+            return lists.read(link, &found, &whole) ? int(found.videos.size()) : 0;
+        };
+        const QByteArray crash = "Traceback (most recent call last):\nKeyError: 'x'\n";
+        // Half of a channel that isn't known yet.
+        channel(60, 100);
+        for (const bool killed : {true, false}) {
+            studio.touch(killed ? "kill-list" : "list-error", crash);
+            QCOMPARE(reads(), 41);
+            QVERIFY(!reader.gap().isEmpty() && reader.failure().isEmpty());
+            QCOMPARE(kept(), 0);
+            QVERIFY(QFile::remove(studio.dir.filePath(killed ? "bin/kill-list" : "bin/list-error")));
+        }
+        channel(1, 100);
+        QCOMPARE(reads(), 100);
+        QVERIFY(reader.gap().isEmpty());
+        QCOMPARE(kept(), 100);
+        // Ten of the newest thirty are not all there is of one that is.
+        channel(91, 100);
+        studio.touch("kill-list");
+        QCOMPARE(reads(), 10);
+        QVERIFY(!reader.gap().isEmpty());
+        QCOMPARE(kept(), 100);
+        QCOMPARE(reads(true), 10);
+        QCOMPARE(kept(), 100);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/kill-list")));
+        channel(1, 101);
+        QCOMPARE(reads(), 101);
+        QVERIFY(reader.gap().isEmpty());
+        // What was given up before is no longer said of the next.
+        reader.restore(reader.collection());
+        QVERIFY(reader.gap().isEmpty());
+    }
+
     void savedFilesTellWhatIsMissing() {
         QTemporaryDir dir;
         const ListedVideo a{"-a", "Neuer Titel", "https://e.org/a", 0, 0, ListedVideo::None}, b{"b", {}, "https://e.org/b", 0, 0, ListedVideo::None};
@@ -1787,6 +2036,58 @@ private slots:
                                 "- [Alt 1](<T [old1].md>) (2026-12-01, 00:01:00)\n"), qPrintable(index));
     }
 
+    void whatTheListLacksKeepsItsPlace() {
+        QTemporaryDir dir;
+        // Someone may have renamed them, even to what a link begins and ends
+        // with. The fourth begins with all of the third.
+        const QStringList files{"Größe [1].md", "東京 [HD] [2].md", "a (<b>) [3].md", "a (<b>) [3].md>) c [4].md",
+                                "T [5].md",     "T [6].txt",         "T [7] (2).md",   QString(200, 'x') + " [8].md"};
+        for (const QString &file : files)
+            QVERIFY(write(dir.filePath(file), "Text\n"));
+        const auto link = [&](int number) { return "- [x \\[1\\]](<" + files[number - 1] + ">) (2026-12-01)\n"; };
+        const auto links = [&](const QList<int> &numbers) {
+            QString all;
+            for (const int number : numbers)
+                all += link(number);
+            return all;
+        };
+        const auto order = [](const QString &text) {
+            static const QRegularExpression id("\\[(\\d)\\](?: \\(2\\))?\\.\\w+>\\)(?: \\(|\\n)");
+            QList<int> numbers;
+            for (auto it = id.globalMatch(text); it.hasNext();)
+                numbers << it.next().captured(1).toInt();
+            return numbers;
+        };
+        const SavedFiles saved(dir.path());
+        const auto after = [&](const QString &previous) { return order(saved.index(course({}), previous)); };
+        const QList<int> mixed{7, 3, 4, 2, 8, 1, 6, 5}, byName{1, 5, 6, 7, 3, 4, 8, 2};
+        QCOMPARE(after(links(mixed)), mixed);
+        QCOMPARE(after({}), byName);
+        // The first place counts, and a link that was cut off is none.
+        QCOMPARE(after(links(mixed) + links(byName)), mixed);
+        QCOMPARE(after(links({8, 6}) + link(2).left(20) + '\n' + link(1)), (QList<int>{8, 6, 1, 5, 7, 3, 4, 2}));
+        QCOMPARE(after(QString("(<").repeated(500) + links(mixed) + QString(">)").repeated(500)), mixed);
+        // What the list has comes first, wherever it was.
+        QCOMPARE(order(saved.index(course({"5", "2"}), links(mixed))), (QList<int>{5, 2, 7, 3, 4, 8, 1, 6}));
+
+        // One file for all goes by the same list.
+        const auto joined = [&](const QString &index) {
+            for (int i = 0; i < files.size(); ++i)
+                write(dir.filePath(files[i]), QByteArray::number(i + 1) + "\n");
+            write(dir.filePath("index.md"), index.toUtf8());
+            QStringList paths;
+            QList<int> numbers;
+            if (Compilation(dir.path()).write(0, &paths).isEmpty())
+                for (const QByteArray &line : read(paths.value(0)).split('\n'))
+                    if (line.size() == 1 && line != "-")
+                        numbers << line.toInt();
+            return numbers;
+        };
+        QCOMPARE(joined(links(mixed)), mixed);
+        QCOMPARE(joined(links(mixed) + links(byName)), mixed);
+        QCOMPARE(joined(links({8, 6}) + "[[2] [1 ]\n" + link(3)).mid(0, 4), (QList<int>{8, 6, 2, 3}));
+    }
+
     void namesAndTopsAreRead() {
         SavedName saved;
         QVERIFY(readSavedName("Alter [HD] Titel [-a].md", &saved));
@@ -1827,6 +2128,48 @@ private slots:
         const QString part = SearchTerms("needle").excerpt(text, 200);
         QVERIFY2(part.startsWith("…word ") && part.endsWith("word…") && part.contains(" needle ") && part.size() <= 202, qPrintable(part));
         QCOMPARE(SearchTerms("needle").excerpt("A needle.", 200), QString("A needle."));
+    }
+
+    // isIn() rules most texts out in a quicker way than it finds words, and what
+    // that misses, nobody would notice. places() goes without.
+    void nothingIsRuledOutByMistake() {
+        // Every character is found by all that differ from it in case only:
+        // s by the long ſ, k by the sign for Kelvin.
+        QHash<char32_t, QStringList> alike;
+        for (char32_t c = 1; c <= 0x10ffff; ++c)
+            if (!QChar::isSurrogate(c))
+                alike[QChar::toCaseFolded(c)] << QString::fromUcs4(&c, 1);
+        int compared = 0;
+        for (const QStringList &each : std::as_const(alike)) {
+            for (const QString &one : each.size() > 1 ? each : QStringList()) {
+                const SearchTerms term('"' + one + '"');
+                for (const QString &other : each) {
+                    QVERIFY2(!term.places(other).isEmpty() && term.isIn(other), qPrintable(one + " in " + other));
+                    ++compared;
+                }
+            }
+        }
+        QVERIFY(compared > 5000);
+
+        const QStringList pieces{"Straße", "STRASSE", "straẞe", "ſimple", "Simple", "\u212aelvin", "kelvin", "TAS\u212a", "taſk", "don’t", "DON'T", "’", "'",
+                                 "ΣΊΣΥΦΟΣ", "σίσυφος", "σίσυφοσ", "İstanbul", "ıstanbul", "istanbul", "Москва", "МОСКВА", "Ångström", "\u212bngström",
+                                 "u\u0308ber", "Über", "中文学习", "学习", "カタカナ", "ภาษาไทย", "𐐀𐐁", "𐐨𐐩", "😀", "👍🏽", "\ufffd", QString(QChar(0xd801)),
+                                 QString(QChar(0xdc00)), "ǅ", "ǆ", "ﬁne", "fine", "µm", "μm", "Ω", "\u2126", "churn", "Churn", "rate", "100%", "C++", QString(QChar(QChar::ByteOrderMark)), "\r"};
+        const QStringList between{" ", " ", " ", "", "\n", "\u00a0", "-"};
+        QRandomGenerator random(1);
+        const auto any = [&](const QStringList &list) { return list[random.bounded(list.size())]; };
+        int found = 0;
+        for (int i = 0; i < 5000; ++i) {
+            QString text, word = any(pieces);
+            for (int j = random.bounded(12); j >= 0; --j)
+                text += any(pieces) + any(between);
+            if (random.bounded(2))
+                word += any(between) + any(pieces);
+            const SearchTerms term('"' + word.left(1 + random.bounded(int(word.size()))) + '"');
+            QVERIFY2(term.isIn(text) == !term.places(text).isEmpty(), qPrintable(word + " in " + text));
+            found += term.isIn(text);
+        }
+        QVERIFY2(found > 500 && found < 4500, qPrintable(QString::number(found)));
     }
 
     void passagesTellWhoAndWhen() {
@@ -1881,6 +2224,78 @@ private slots:
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("leim lack"), go).size() == 1);
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("published"), go).isEmpty()); // only what is said
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("leim"), stop).isEmpty());
+    }
+
+    // Several are read at once, which is not to be seen in what comes out.
+    void transcriptsAreSearchedAsIfOneByOne() {
+        QTemporaryDir dir;
+        const QList<QByteArray> bodies{"Churn rate.", "churn\nrate", "Die Churn\r\nRate.\r\n\r\nchurn", "\xff\xc3 churn \xe2\x80", "Don’t \xe2\x84\xaa churn",
+                                       "**Ada** [00:00:05]\nChurn.\n\n[00:00:09] Rate, churn.", "Nichts.", "", "学习churn和"};
+        QStringList folders{dir.path()}, paths;
+        for (const char *name : {"A [a]", "B [b]", "C [c]"})
+            folders << dir.filePath(name);
+        QRandomGenerator random(1);
+        for (int i = 0; i < 300; ++i) {
+            const QString folder = folders[random.bounded(4)];
+            QVERIFY(QDir().mkpath(folder));
+            const QByteArray front = "---\npublished: 2026-01-0" + QByteArray::number(random.bounded(1, 9)) + "\n---\n\n";
+            write(folder + QString("/T [%1].md").arg(random.bounded(200)),
+                  (i % 20 ? "" : "\xef\xbb\xbf") + (i % 9 ? front : QByteArray()) + bodies[random.bounded(bodies.size())] + "\n\n" + bodies[random.bounded(bodies.size())]);
+        }
+        // Not to be read, or gone by the time it would be.
+        QVERIFY(QFile::setPermissions(transcriptsIn(folders[1]).first(), {}));
+        QVERIFY(QFile::link(dir.filePath("gone"), folders[2] + "/T [gone].md"));
+
+        for (const QString &folder : std::as_const(folders))
+            paths << transcriptsIn(folder);
+        for (const char *text : {"churn", "churn rate", "\"churn rate\"", "k", "don't", "学习", "niemals", "\ufffd"}) {
+            const SearchTerms terms(text);
+            QList<std::tuple<qsizetype, QString, QString>> expected;
+            QSet<QString> known;
+            for (const QString &path : std::as_const(paths)) {
+                SavedTranscript transcript;
+                SavedName saved;
+                if (!readTranscript(path, &transcript).isEmpty() || !terms.isIn(transcript.body))
+                    continue;
+                const QList<Passage> passages = passagesIn(transcript);
+                const auto count = std::count_if(passages.begin(), passages.end(), [&](const Passage &each) { return terms.isIn(each.text); });
+                QVERIFY(readSavedName(QFileInfo(path).fileName(), &saved));
+                if (count == 0 || known.contains(saved.id))
+                    continue;
+                known << saved.id;
+                expected << std::tuple(count, transcript.published, path);
+            }
+            std::stable_sort(expected.begin(), expected.end(), [](const auto &a, const auto &b) {
+                return std::pair(std::get<0>(a), std::get<1>(a)) > std::pair(std::get<0>(b), std::get<1>(b));
+            });
+            QList<std::tuple<qsizetype, QString, QString>> found;
+            const std::atomic<bool> go{false};
+            for (const Found &each : searchTranscripts(dir.path(), terms, go))
+                found << std::tuple(each.passages.size(), each.transcript.published, each.transcript.path);
+            QCOMPARE(found, expected);
+            QCOMPARE(found.isEmpty(), text == QByteArray("niemals"));
+
+            // With only so many wanted, the first come with theirs and the rest
+            // is counted.
+            const QList<Found> all = searchTranscripts(dir.path(), terms, go);
+            for (const int most : {1, 10, 100}) {
+                const QList<Found> some = searchTranscripts(dir.path(), terms, go, most);
+                QCOMPARE(some.size(), all.size());
+                qsizetype rows = 0, held = 0;
+                for (qsizetype i = 0; i < all.size(); ++i) {
+                    QCOMPARE(some[i].transcript.path, all[i].transcript.path);
+                    QCOMPARE(some[i].count, all[i].passages.size());
+                    held += some[i].passages.size();
+                    if (rows >= most)
+                        continue;
+                    QCOMPARE(some[i].passages.size(), all[i].passages.size());
+                    for (qsizetype j = 0; j < all[i].passages.size(); ++j, ++rows)
+                        QCOMPARE(some[i].passages[j].text, all[i].passages[j].text);
+                }
+                // No more of them than twice what was wanted, and a transcript.
+                QVERIFY2(held <= 2 * most + 4, qPrintable(QString::number(held)));
+            }
+        }
     }
 
     void transcriptsBecomeOneFile() {
@@ -2010,6 +2425,12 @@ private slots:
             QVERIFY2(!there.newest(&found, &key), to);
         }
         QVERIFY(write(path, good));
+        QVERIFY(there.newest(&found, &key) && !there.newest(&found, &key, {key}));
+        // Who found it done doesn't take away what was started since.
+        const QDateTime written = QFileInfo(path).lastModified();
+        QVERIFY(!there.remove(key, written.addSecs(-1)) && there.newest(&found, &key));
+        QVERIFY(there.remove(key, written) && !there.newest(&found, &key));
+        QVERIFY(write(path, good));
         QVERIFY(there.newest(&found, &key) && there.remove(key) && !there.newest(&found, &key));
     }
 
@@ -2043,6 +2464,13 @@ private slots:
         QCOMPARE(skipped[0][1].toStringList().size(), 1);
         const QByteArray index = read(queue.indexPath());
         QVERIFY(index.indexOf("[a].md") < index.indexOf("[b].md") && index.indexOf("[b].md") < index.indexOf("[c].md"));
+
+        // What was read of another folder says nothing about this one.
+        const int before = studio.calls();
+        queue.start(studio.options(), list, {0, 1}, std::make_shared<const SavedFiles>(studio.dir.filePath("bin")));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.skipped(), 2);
+        QCOMPARE(studio.calls(), before);
         QCOMPARE(leftovers(), QStringList());
     }
 
@@ -2069,6 +2497,85 @@ private slots:
         QCOMPARE(queue.state(), Queue::Failed);
         QCOMPARE(queue.failed(), 5);
         QVERIFY(queue.failure().contains("Something new"));
+    }
+
+    void queueWaitsForTheNetwork() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c"};
+        const Collection list = course(ids);
+        studio.list(ids);
+        const QByteArray gone = "ERROR: [youtube] b: Failed to establish a new connection: [Errno 111] Connection refused\n";
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended), finished(&queue, &Queue::finishedOne);
+        const auto again = [&] { return QDir(studio.folder()).removeRecursively(); };
+
+        // It was there for the first one, so the second is tried until it's back.
+        studio.touch("error-b", gone);
+        queue.setPatience(50, 600000);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_VERIFY_WITH_TIMEOUT(studio.calls() >= 5 && queue.isOffline(), 10000);
+        QCOMPARE(queue.state(), Queue::Pausing);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(queue.failed(), 0);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 3);
+        QCOMPARE(finished.count(), 3);
+        QVERIFY(studio.has("b", ".md") && !queue.isOffline());
+
+        // Stopping doesn't wait for it.
+        QVERIFY(again());
+        studio.touch("error-b", gone);
+        queue.setPatience(600000, 600000);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_VERIFY_WITH_TIMEOUT(queue.isOffline(), 10000);
+        queue.cancel();
+        QCOMPARE(queue.state(), Queue::Cancelled);
+        QCOMPARE(ended.count(), 2);
+
+        // Nor does it wait forever, and then says why.
+        QVERIFY(again());
+        queue.setPatience(1, 0);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.state(), Queue::Failed);
+        QCOMPARE(queue.failed(), 1);
+        QVERIFY(queue.failure().contains("Connection refused") && !queue.isOffline());
+
+        // One that alone gets no answer doesn't keep the others.
+        QVERIFY(again());
+        studio.touch("error-b", "ERROR: [youtube] b: The read operation timed out\n");
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 4, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 2);
+
+        // The patience is for all of them together, not for each.
+        QVERIFY(again());
+        studio.touch("error-c", "ERROR: [youtube] c: The read operation timed out\n");
+        const int before = studio.calls();
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 5, 10000);
+        QCOMPARE(queue.failed(), 2);
+        QCOMPARE(studio.calls(), before + 5); // two for a, two for b, one for c
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-c")));
+
+        // A network that never was there, or a site that has had enough: no
+        // second try.
+        queue.setPatience(1, 600000);
+        for (const QByteArray &error : {gone, QByteArray("ERROR: [youtube] b: HTTP Error 429: Too Many Requests\n")}) {
+            const bool refused = error != gone;
+            QVERIFY(again());
+            QFile::remove(studio.dir.filePath("bin/error-a"));
+            studio.touch(refused ? "error-b" : "error-a", error);
+            const int calls = studio.calls();
+            queue.start(studio.options(), list, {0, 1, 2});
+            QTRY_VERIFY_WITH_TIMEOUT(!queue.running(), 10000);
+            QCOMPARE(queue.state(), Queue::Failed);
+            QCOMPARE(studio.calls(), calls + (refused ? 3 : 1));
+        }
     }
 
     void queueGoesOnPastMembersVideos() {
@@ -2390,11 +2897,91 @@ private slots:
         reader.stop();
         QTRY_COMPARE(ended.count(), 5);
         QVERIFY(reader.stopped() && !reader.running());
-        CollectionReader without(studio.tools.ytDlp, "/nowhere/ffprobe");
-        QSignalSpy gaveUp(&without, &CollectionReader::ended);
-        without.start(own);
-        QTRY_COMPARE(gaveUp.count(), 1);
-        QVERIFY(without.failure().contains("ffmpeg"));
+    }
+
+    void readerNeedsNoProgramForFiles() {
+        const Studio studio;
+        studio.record("a.wav");
+        const QByteArray before = qgetenv("PATH");
+        qputenv("PATH", "/nowhere");
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.start(studio.dir.filePath("own"));
+        const bool hasEnded = QTest::qWaitFor([&] { return ended.count() == 1; });
+        qputenv("PATH", before);
+        QVERIFY(hasEnded);
+        QCOMPARE(reader.failure(), QString());
+        QCOMPARE(reader.collection().videos.value(0).durationMs, 1000);
+
+        // Getting them does, and that is said once and not for each.
+        Studio without;
+        without.tools.ffmpeg = "/nowhere/ffmpeg";
+        const auto job = without.job();
+        Queue queue(job.get());
+        QSignalSpy started(&queue, &Queue::started), stuck(&queue, &Queue::ended);
+        Collection files = reader.collection();
+        files.videos << files.videos.first();
+        queue.start(without.options(), files, {0, 1});
+        QTRY_COMPARE(stuck.count(), 1);
+        QCOMPARE(started.count(), 1);
+        QVERIFY(queue.failure().contains("ffmpeg"));
+    }
+
+    void readerKeepsTheOrderOfFiles() {
+        const Studio studio;
+        const QString own = studio.dir.filePath("own");
+        QStringList first;
+        for (int i = 0; i < 100; ++i) {
+            first << studio.record(QString("%1.wav").arg(i));
+            // The same once more, further down.
+            QVERIFY(QFile::copy(first.last(), own + QString("/%1 again.wav").arg(i + 100)));
+        }
+        // It takes longest, and is still the first.
+        QVERIFY(write(first[0], read(first[0]) + QByteArray(400 << 10, '\0')));
+        CollectionReader reader(studio.tools.ytDlp);
+        QSignalSpy grew(&reader, &CollectionReader::grew), ended(&reader, &CollectionReader::ended);
+        const auto files = [&] {
+            QStringList paths;
+            for (const ListedVideo &file : reader.collection().videos)
+                paths << file.url;
+            return paths;
+        };
+        reader.start(own);
+        QTRY_COMPARE(ended.count(), 1);
+        // The one that was changed isn't like its copy anymore.
+        QCOMPARE(files(), first + QStringList{own + "/100 again.wav"});
+        QCOMPARE(grew.count(), 101);
+        reader.start(own, {}, 7);
+        QTRY_COMPARE(ended.count(), 2);
+        QCOMPARE(files(), first.first(7));
+
+        // Stopped halfway it keeps what it has and ends once, and another can
+        // begin right away.
+        auto stopping = connect(&reader, &CollectionReader::grew, this, [&] {
+            if (reader.collection().videos.size() == 5) {
+                reader.stop();
+                reader.stop();
+            }
+        });
+        reader.start(own);
+        QTRY_COMPARE(ended.count(), 3);
+        disconnect(stopping);
+        QVERIFY(reader.stopped() && !reader.running() && reader.failure().isEmpty());
+        QCOMPARE(files(), first.first(5));
+        reader.startFiles({first[8], first[9]});
+        QTRY_COMPARE(ended.count(), 4);
+        QCOMPARE(files(), (QStringList{first[8], first[9]}));
+        QTest::qWait(50);
+        QCOMPARE(ended.count(), 4);
+        QCOMPARE(files().size(), 2);
+
+        // Gone while its files are read, at any point of it.
+        for (int count = 0; count < 20; ++count) {
+            auto leaving = std::make_unique<CollectionReader>(studio.tools.ytDlp);
+            leaving->start(own);
+            QTRY_VERIFY(leaving->collection().videos.size() >= count);
+            leaving.reset();
+        }
     }
 
     void readerUsesWhatArrived() {
@@ -2494,11 +3081,11 @@ private slots:
         // What is there already needs no tick, until more is wanted of it.
         QVERIFY(QDir(dir.path()).mkdir("Der Kanal [@kanal]"));
         QVERIFY(write(dir.filePath("Der Kanal [@kanal]/x [b].md"), "text") && write(dir.filePath("Der Kanal [@kanal]/x [b].opus"), "x"));
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 2, 4}));
         QCOMPARE(list.data(list.index(1), VideoList::StateRole).toInt(), int(VideoList::There));
         options.formats |= TranscriptFormat::Text;
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
 
         // A login may open members' videos, but isn't one's membership.
@@ -2506,13 +3093,13 @@ private slots:
         members["availability"] = "subscriber_only";
         channel.add(listed("m", "Für Mitglieder", members));
         list.grow(channel);
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         const auto state = [&](int place) { return list.data(list.index(place), VideoList::StateRole).toInt(); };
         list.toggle(5);
         QCOMPARE(state(5), int(VideoList::Unavailable));
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
         options.login = kLogin;
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(state(5), int(VideoList::Open));
         QCOMPARE(state(3), int(VideoList::Unavailable)); // still live
         QCOMPARE(list.data(list.index(5), VideoList::NoteRole).toString(), QString("Members only"));
@@ -2520,7 +3107,7 @@ private slots:
         list.toggle(5);
         QVERIFY(list.tickedPlaces().contains(5));
         options.login = {};
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(state(5), int(VideoList::Unavailable));
         QVERIFY(!list.tickedPlaces().contains(5));
 
@@ -2550,7 +3137,7 @@ private slots:
         VideoList list;
         const QAbstractItemModelTester tester(&list, QAbstractItemModelTester::FailureReportingMode::QtTest);
         list.grow(collection);
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         const auto at = [&](int row, int role) { return list.data(list.index(row), role); };
         QCOMPARE(at(1, VideoList::StateRole).toInt(), int(VideoList::Before));
         QCOMPARE(at(1, VideoList::FormatsRole).toString(), QString("MD"));
@@ -2571,18 +3158,18 @@ private slots:
         list.toggle(1);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2}));
         QCOMPARE(list.sections()[0].toMap()["ticked"].toInt(), 2);
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2}));
         QCOMPARE(list.before(), 2);
         list.tickBefore();
         QCOMPARE(list.tickedPlaces(), (QList<int>{1, 3}));
         list.setState(1, VideoList::Failed, "Weg");
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(1, VideoList::NoteRole).toString(), QString("Weg"));
         list.setState(1, VideoList::Open);
 
         // They go with the finished ones.
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         list.setFinished(VideoList::Last);
         QCOMPARE(list.placeOf(1), 2);
         list.setFinished(VideoList::Hidden);
@@ -2592,17 +3179,65 @@ private slots:
 
         // Another format wasn't done yet.
         options.formats |= TranscriptFormat::Subtitles;
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(1, VideoList::StateRole).toInt(), int(VideoList::Open));
         QCOMPARE(at(1, VideoList::FormatsRole).toString(), QString("MD"));
         QCOMPARE(list.tickedPlaces(), (QList<int>{1, 3}));
         options.formats = TranscriptFormat::Markdown;
         // What is in the folder is there, and known from then on.
         QVERIFY(QDir().mkpath(options.outputDirectory + "/Kurs [PL1]") && write(options.outputDirectory + "/Kurs [PL1]/A [a].md", "text"));
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(0, VideoList::StateRole).toInt(), int(VideoList::There));
         QCOMPARE(at(0, VideoList::FormatsRole).toString(), QString("MD"));
         QCOMPARE(VideoList::labelOf(Kind::Markdown | Kind::Subtitles | Kind::Sound | Kind::Picture | Kind::SilentPicture), QString("MD · SRT · Audio · Video"));
+    }
+
+    // Going on with a list says of thousands what is known already, and each
+    // time everyone who listens looks at the whole list.
+    void videoListOnlyTellsWhatChanged() {
+        VideoList list;
+        const QAbstractItemModelTester tester(&list, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        list.grow(course({"a", "b", "c", "d"}));
+        list.setState(1, VideoList::There);
+        list.setState(2, VideoList::Failed, "Weg");
+        QSignalSpy totals(&list, &VideoList::totalsChanged), current(&list, &VideoList::currentRowChanged), data(&list, &QAbstractItemModel::dataChanged);
+        const auto told = [&] {
+            const bool any = !totals.isEmpty() || !current.isEmpty() || !data.isEmpty();
+            totals.clear();
+            current.clear();
+            data.clear();
+            return any;
+        };
+        for (const VideoList::Finished finished : {VideoList::InPlace, VideoList::Last, VideoList::Hidden}) {
+            list.setFinished(finished);
+            told();
+            list.setState(1, VideoList::There);
+            list.setState(2, VideoList::Failed, "Weg");
+            QVERIFY(!told());
+            QCOMPARE(list.rowCount(), finished == VideoList::Hidden ? 3 : 4);
+        }
+        list.setFinished(VideoList::InPlace);
+        // Another reason is something new, and so is another state.
+        told();
+        list.setState(2, VideoList::Failed, "Privat");
+        QVERIFY(told());
+        QCOMPARE(list.data(list.index(2), VideoList::NoteRole).toString(), QString("Privat"));
+        list.setState(1, VideoList::Working);
+        QVERIFY(told());
+        QCOMPARE(list.currentRow(), 1);
+        list.setState(1, VideoList::There);
+        QVERIFY(told());
+        QCOMPARE(list.done(), 1);
+        // One whose title came to be another may not be among those shown anymore.
+        list.setFilter("video");
+        list.setTitle(2, "Anders");
+        list.setState(2, VideoList::Failed, "Privat");
+        QCOMPARE(list.rowCount(), 3);
+        QCOMPARE(list.placeOf(2), 3);
+        list.setTitle(2, "Video c");
+        list.setState(2, VideoList::Failed, "Privat");
+        QCOMPARE(list.rowCount(), 4);
+        QCOMPARE(list.placeOf(2), 2);
     }
 
     void videoListPutsFinishedOnesAside() {
@@ -2624,7 +3259,7 @@ private slots:
         list.grow(collection);
         QVERIFY(QDir(dir.path()).mkdir("Kurs [PL1]"));
         QVERIFY(write(dir.filePath("Kurs [PL1]/B [b].md"), "text"));
-        list.compare(collection, options);
+        lookFor(list, collection, options);
         QCOMPARE(places(), (Places{0, 2, 3, 4, 1}));
         // The finished ones keep the order of the list among themselves.
         QSignalSpy resets(&list, &QAbstractItemModel::modelReset);
@@ -3371,8 +4006,18 @@ private slots:
         QCOMPARE(speakersIn(read(file("c", ".md"))), (QStringList{"Cy", "Speaker 2"}));
         QVERIFY(read(file("d", ".srt")).contains("Ada: xxx"));
 
-        // Two who become one leave nobody to tell apart.
+        // Two who become one leave nobody to tell apart, also when that was read
+        // just before.
+        const Brake brake(file("d", ".md"));
+        if (brake.works()) {
+            window.setTimestamps(false);
+            QTRY_VERIFY(brake.holds());
+        }
         window.nameVoice(1, "Ada");
+        QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 2, 3}));
+        brake.release();
+        QSignalSpy compared(&window, &Backend::historyChanged);
+        QVERIFY(!brake.works() || compared.wait());
         QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 2, 3}));
     }
 
@@ -3416,6 +4061,68 @@ private slots:
         Backend later(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
         QTest::qWait(50);
         QVERIFY(later.unfinished().isEmpty());
+    }
+
+    void backendTellsWhenTheNetworkIsGone() {
+        Studio studio;
+        studio.list({"a", "b"});
+        studio.touch("error-b", "ERROR: [youtube] b: Failed to resolve 'www.youtube.com'\n");
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nformats=1\n"));
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Offline"), 10000);
+        QVERIFY(backend.running() && backend.failure().isEmpty());
+        backend.cancel();
+        QCOMPARE(backend.stage(), QString("Cancelled"));
+        // It is offered again later.
+        QTRY_COMPARE(backend.unfinished()["done"].toInt(), 1);
+        QCOMPARE(backend.unfinished()["count"].toInt(), 2);
+    }
+
+    void backendReadsTheFolderOnceToGoOn() {
+        Studio studio;
+        studio.list({"a", "b", "c", "d"});
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nformats=1\nkeepAudio=false\n"));
+        {
+            Backend before(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+            before.start(link);
+            QTRY_COMPARE_WITH_TIMEOUT(before.stage(), QString("Listed"), 10000);
+            // What came into the folder since the list was read counts as well.
+            QVERIFY(QDir().mkpath(studio.folder()) && write(studio.folder() + "/Video a [a].md", "text"));
+            connect(before.list(), &QAbstractItemModel::dataChanged, this, [&] { studio.transcriber.wait = studio.has("b", ".md"); });
+            before.start(link);
+            QTRY_VERIFY_WITH_TIMEOUT(studio.has("b", ".md") && before.stage() == "Transcribing", 10000);
+            QVERIFY(!studio.has("a", ".md"));
+        }
+        studio.transcriber.wait = false;
+        Backend after(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_COMPARE(after.unfinished()["done"].toInt(), 2);
+        // And so does what came since the window offered to go on.
+        const QString c = studio.folder() + "/Video c [c].md";
+        QVERIFY(write(c, "text"));
+        const int watch = inotify_init1(IN_NONBLOCK);
+        QVERIFY(watch >= 0 && inotify_add_watch(watch, QFile::encodeName(c).constData(), IN_OPEN | IN_CLOSE) >= 0);
+        // At its end the list is read again, so this looks before that.
+        studio.transcriber.wait = true;
+        after.resume();
+        QTRY_COMPARE_WITH_TIMEOUT(after.stage(), QString("Transcribing"), 10000);
+        // Being watched itself, the file has no name in there.
+        inotify_event events[64];
+        const ssize_t size = ::read(watch, events, sizeof events);
+        ::close(watch);
+        int opened = 0;
+        for (ssize_t i = 0; i < size / ssize_t(sizeof *events); ++i)
+            opened += bool(events[i].mask & IN_OPEN);
+        QCOMPARE(opened, 1);
+        studio.transcriber.wait = false;
+        QTRY_COMPARE_WITH_TIMEOUT(after.stage(), QString("Done"), 10000);
+        QVERIFY(!studio.has("c", ".md") && studio.has("d", ".md"));
+        QCOMPARE(after.listProgress()["skipped"].toInt(), 3);
+        QCOMPARE(after.list()->done(), 4);
     }
 
     void backendRemembersWhatWasDone() {
@@ -3489,6 +4196,380 @@ private slots:
         QVERIFY(QUrl(opened.urls.first()).toLocalFile().startsWith(studio.folder()));
         later.openVideo(0); // whose file is gone
         QCOMPARE(opened.urls.size(), 1);
+    }
+
+    void historiesOfTwoThreadsBecomeOne() {
+        const QTemporaryDir dir;
+        const QString path = dir.filePath("state/history.jsonl"), folder = dir.filePath("a"), other = dir.filePath("b");
+        const auto knows = [](const History &history, const QString &id) { return history.find({}, "https://www.youtube.com/watch?v=" + id) != nullptr; };
+        QVERIFY(transcribed(folder, "a") && transcribed(other, "b"));
+        History window(path);
+        window.learnFrom(folder);
+        const int before = window.revision();
+
+        // Both went on, and so did another window.
+        History beside = window;
+        QVERIFY(transcribed(folder, "c"));
+        window.learn(SavedFiles(folder));
+        beside.learnFrom(other);
+        QVERIFY(transcribed(folder, "d"));
+        History(path).learn(SavedFiles(folder));
+        QVERIFY(!knows(window, "b") && !knows(beside, "d"));
+        window.takeOver(std::move(beside));
+        for (const char *id : {"a", "b", "c", "d"})
+            QVERIFY2(knows(window, id), id);
+        QVERIFY(window.revision() > before);
+
+        // One that is behind takes nothing back.
+        beside = window;
+        QVERIFY(transcribed(folder, "e"));
+        window.learn(SavedFiles(folder));
+        window.takeOver(std::move(beside));
+        QVERIFY(knows(window, "e"));
+        // Forgotten is forgotten.
+        beside = window;
+        QVERIFY(QFile::remove(path));
+        window.takeOver(std::move(beside));
+        QVERIFY(!knows(window, "a"));
+
+        // A folder that wasn't read to its end is still to be looked through.
+        std::atomic<bool> cancel{true};
+        window.learnFrom(folder, &cancel);
+        QVERIFY(!knows(window, "a") && !QFile::exists(path));
+        cancel = false;
+        window.learnFrom(folder, &cancel);
+        QVERIFY(knows(window, "a"));
+
+        // All at once, each with its own.
+        QStringList ids;
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < 3; ++thread) {
+            const QString own = dir.filePath(QString("own%1").arg(thread));
+            for (int i = 0; i < 40; ++i) {
+                ids << QString("t%1-%2").arg(thread).arg(i);
+                QVERIFY(transcribed(QString("%1/%2").arg(own).arg(i % 4), ids.last()));
+            }
+            threads.emplace_back([history = window, own]() mutable { history.learnFrom(own); });
+        }
+        for (int i = 0; i < 20; ++i) {
+            QVERIFY(transcribed(dir.filePath("w"), QString("w%1").arg(i)));
+            window.learn(SavedFiles(dir.filePath("w")));
+        }
+        for (std::thread &each : threads)
+            each.join();
+        window.refresh();
+        for (const QString &id : std::as_const(ids))
+            QVERIFY2(knows(window, id), qPrintable(id));
+        QVERIFY(knows(window, "w0") && knows(window, "w19") && knows(window, "a"));
+    }
+
+    void whatIsDoneWhileItLearnsIsKept() {
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a"));
+        // One that is elsewhere by now.
+        QVERIFY(transcribed(studio.out + "/more", "b"));
+        const Brake brake(studio.out + "/more/Video b [b].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_VERIFY(brake.holds());
+        const auto known = [&](const QString &id) { return !backend.doneBefore("https://www.youtube.com/watch?v=" + id).isEmpty(); };
+        QVERIFY(!known("b"));
+
+        // A video gets done meanwhile, and another window has one too.
+        backend.start("https://youtu.be/abc123");
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QVERIFY(known("abc123"));
+        QVERIFY(transcribed(studio.dir.filePath("beside"), "z"));
+        History(studio.dir.filePath("history.jsonl")).learn(SavedFiles(studio.dir.filePath("beside")));
+
+        // A list is loading until it is known what was done of it.
+        studio.list({"a", "b", "c"});
+        backend.start(link);
+        QTRY_COMPARE(backend.list()->total(), 3);
+        QTest::qWait(400);
+        QCOMPARE(backend.stage(), QString("Listing"));
+        QVERIFY(backend.running());
+        const int calls = studio.calls();
+        backend.start(link);
+        QCOMPARE(backend.stage(), QString("Listing"));
+        QCOMPARE(studio.calls(), calls);
+
+        brake.release();
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(!backend.running());
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{2});
+        QCOMPARE(backend.listFolder(), studio.folder());
+        for (const char *id : {"a", "b", "abc123", "z"})
+            QVERIFY2(known(id), id);
+    }
+
+    void aStartWaitsForTheFolder() {
+        Window w;
+        QVERIFY(w.window);
+        Studio &studio = w.studio;
+        Backend &backend = w.backend;
+        // The first was done before as SRT, and is gone.
+        QVERIFY(write(studio.dir.filePath("history.jsonl"),
+                      "{\"when\":\"2026-12-01T12:00:00\",\"url\":\"https://www.youtube.com/watch?v=a\",\"files\":{\"srt\":\"/gone/a.srt\"}}\n"));
+        QVERIFY(transcribed(studio.folder(), "x"));
+        w.picker.answer = studio.out;
+        backend.chooseFolder();
+        backend.setKeepAudio(false);
+        studio.list({"a", "b"});
+        auto *start = w.find("startButton"), *url = w.find("urlField"), *box = w.find("subtitlesBox");
+        url->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+
+        const Brake brake(studio.folder() + "/Video x [x].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        backend.setMarkdown(false);
+        box->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QVERIFY(backend.subtitles());
+        // Nothing moves for the moment that this mostly takes.
+        QVERIFY(!backend.running() && box->hasActiveFocus());
+        QCOMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(start->isVisible() && start->isEnabled() && !w.find("listLoading")->isVisible());
+        const int calls = studio.calls();
+        w.click(start);
+        QVERIFY(backend.running());
+        QTRY_VERIFY(brake.holds());
+        QTRY_COMPARE(backend.stage(), QString("Listing"));
+        QTRY_VERIFY(w.find("listLoading")->isVisible());
+        QVERIFY(!start->isVisible());
+        QCOMPARE(studio.calls(), calls);
+
+        // The click still counts, and for what is left with the choices of then.
+        w.picker.answer = studio.dir.filePath("elsewhere");
+        backend.chooseFolder();
+        brake.release();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(w.text("summary"), QString("1 saved"));
+        QVERIFY(studio.has("b", ".srt") && !studio.has("a", ".srt"));
+        QVERIFY(!QFile::exists(studio.dir.filePath("elsewhere")));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void halfAListSaysSoWhileItsFolderIsRead() {
+        Window w;
+        QVERIFY(w.window);
+        Studio &studio = w.studio;
+        Backend &backend = w.backend;
+        QVERIFY(transcribed(studio.folder(), "a"));
+        w.picker.answer = studio.out;
+        backend.chooseFolder();
+        // Once the history knows the folder, it is the list that reads it.
+        QTRY_VERIFY(!backend.doneBefore("https://www.youtube.com/watch?v=a").isEmpty());
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        studio.list({"a", "b"});
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        auto *hint = w.find("listIncomplete");
+        w.find("urlField")->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(brake.holds(), 10000);
+        QTRY_VERIFY(backend.listIncomplete());
+        QTRY_VERIFY(hint->isVisible());
+        // Whoever doesn't wait for the folder has half a list all the same.
+        backend.cancel();
+        QCOMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(hint->isVisible());
+        brake.release();
+
+        // It goes with the next try, and doesn't come back with another list.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        backend.reload();
+        QVERIFY(!hint->isVisible());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QVERIFY(!hint->isVisible());
+        backend.take({studio.record("one.wav"), studio.record("two.wav")});
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QVERIFY(backend.listOfFiles() && !hint->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void whatWasReadForSomethingElseIsForgotten_data() {
+        QTest::addColumn<QString>("what");
+        for (const char *what : {"choice", "folder", "video", "list", "reload", "stop", "stopped start"})
+            QTest::newRow(what) << what;
+    }
+
+    void whatWasReadForSomethingElseIsForgotten() {
+        QFETCH(QString, what);
+        Studio studio;
+        FakePicker picker;
+        picker.answer = studio.dir.filePath("elsewhere");
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a") && transcribed(picker.answer + "/Kurs [PL1]", "b"));
+        studio.list({"a", "b", "c"});
+        Backend backend(&studio.transcriber, studio.models.get(), &picker, studio.tools, settings);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+
+        // As SRT there would be three to get.
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        bool three = false;
+        connect(backend.list(), &VideoList::totalsChanged, this, [&] { three |= backend.list()->ticked() == 3; });
+        backend.setMarkdown(false);
+        backend.setSubtitles(true);
+        QTRY_VERIFY(brake.holds());
+        const int calls = studio.calls();
+        if (what == "choice") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+        } else if (what == "folder") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            backend.chooseFolder();
+        } else if (what == "video") {
+            backend.start("https://www.youtube.com/watch?v=c");
+            QVERIFY(!backend.listed());
+        } else if (what == "list") {
+            backend.take({studio.record("one.wav"), studio.record("two.wav")});
+            QVERIFY(backend.listOfFiles());
+        } else if (what == "reload") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            studio.list({"c"});
+            backend.reload();
+        } else {
+            if (what == "stopped start")
+                backend.start(link);
+            QTRY_VERIFY(backend.running());
+            backend.cancel();
+            QVERIFY(!backend.running());
+            QCOMPARE(backend.stage(), QString("Listed"));
+        }
+        brake.release();
+        QTest::qWait(100);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.running(), 10000);
+        if (what == "choice") {
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+        } else if (what == "folder") {
+            QTRY_COMPARE(backend.listFolder(), picker.answer + "/Kurs [PL1]");
+            // The first was done before, in the other folder.
+            QCOMPARE(backend.list()->tickedPlaces(), QList<int>{2});
+        } else if (what == "video") {
+            QCOMPARE(backend.stage(), QString("Done"));
+            QVERIFY(!backend.listed() && backend.listFolder().isEmpty());
+            QCOMPARE(backend.list()->total(), 0);
+        } else if (what == "list") {
+            QCOMPARE(backend.stage(), QString("Listed"));
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+            QCOMPARE(backend.listFolder(), studio.out);
+        } else if (what == "reload") {
+            QCOMPARE(backend.stage(), QString("Listed"));
+            QCOMPARE(backend.list()->tickedPlaces(), QList<int>{0});
+        } else {
+            QCOMPARE(studio.calls(), calls);
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+            // It is looked at before anything of it starts.
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            backend.start(link);
+            QVERIFY(backend.running());
+            QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+            QCOMPARE(backend.listProgress()["saved"].toInt(), 2);
+        }
+        QVERIFY(!three);
+    }
+
+    void aWindowClosesWhileItReads_data() {
+        QTest::addColumn<QString>("what");
+        for (const char *what : {"learning", "comparing", "seeking"})
+            QTest::newRow(what) << what;
+    }
+
+    void aWindowClosesWhileItReads() {
+        QFETCH(QString, what);
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a") && transcribed(studio.folder(), "b"));
+        studio.list({"a", "b", "c"});
+        const auto window = [&] { return std::make_unique<Backend>(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings); };
+        std::unique_ptr<Backend> backend;
+        if (what != "learning") {
+            backend = window();
+            backend->start(link);
+            QTRY_COMPARE_WITH_TIMEOUT(backend->stage(), QString("Listed"), 10000);
+        }
+        if (what == "seeking") {
+            Run run;
+            run.url = link;
+            run.collection = course({"a", "b", "c"});
+            run.places = {0, 1, 2};
+            run.options.outputDirectory = studio.out;
+            UnfinishedRuns(studio.dir.filePath("unfinished")).begin(run);
+        }
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        if (what == "comparing")
+            backend->setSpeakers(false);
+        else
+            backend = window();
+        QTRY_VERIFY(brake.holds());
+        // It waits for the thread, which goes no further than it has to.
+        std::thread later([&] { QThread::msleep(50); brake.release(); });
+        backend.reset();
+        later.join();
+
+        backend = window();
+        QTRY_VERIFY(!backend->doneBefore("https://www.youtube.com/watch?v=b").isEmpty());
+        QVERIFY(!backend->doneBefore("https://www.youtube.com/watch?v=a").isEmpty());
+    }
+
+    void goingOnWaitsForTheFolder() {
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a"));
+        Run run;
+        run.url = link;
+        run.collection = course({"a", "b", "c"});
+        run.places = {0, 1};
+        run.options.outputDirectory = studio.out;
+        run.options.keepAudio = false;
+        run.started = QDateTime::currentDateTime().addSecs(-60);
+        studio.list({"a", "b", "c"});
+        UnfinishedRuns(studio.dir.filePath("unfinished")).begin(run);
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_COMPARE(backend.unfinished()["done"].toInt(), 1);
+
+        Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        backend.resume();
+        QVERIFY(backend.running());
+        QTRY_VERIFY(brake.holds());
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+        // Stopped before it began, there is still as much to go on with.
+        backend.cancel();
+        QVERIFY(!backend.running());
+        QCOMPARE(backend.unfinished()["count"].toInt(), 2);
+        backend.resume();
+        QVERIFY(backend.running());
+        QCOMPARE(studio.calls(), 0);
+        brake.release();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(backend.listProgress()["count"].toInt(), 2);
+        QCOMPARE(backend.listProgress()["skipped"].toInt(), 1);
+        QVERIFY(studio.has("b", ".md") && !studio.has("a", ".md") && !studio.has("c", ".md"));
+        QVERIFY(backend.unfinished().isEmpty());
+        QTest::qWait(50);
+        QVERIFY(backend.unfinished().isEmpty());
     }
 
     void modelsAreManaged() {
@@ -3667,6 +4748,182 @@ private slots:
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
     }
 
+    void commandLineTellsOfHalfAList() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_STATE_HOME", studio.dir.filePath("state"));
+        process.setProcessEnvironment(environment);
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+        const auto run = [&](const QStringList &arguments) {
+            if (process.isOpen()) {
+                process.readAllStandardOutput();
+                process.readAllStandardError();
+            }
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        const auto object = [&] { return QJsonDocument::fromJson(process.readAllStandardOutput()).object(); };
+
+        // Half a list is told about, and what was found of it is still good.
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        const QString missing = "The list is incomplete: PL1 page 21: Unable to download API page: timed out";
+        QCOMPARE(run({"list", link}), 1);
+        QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
+        QVERIFY(process.readAllStandardError().contains("Failed: " + missing.toUtf8()));
+        QCOMPARE(run({"list", link, "--json"}), 1);
+        QJsonObject half = object();
+        QVERIFY(!half.value("ok").toBool(true) && half.value("incomplete").toBool());
+        QCOMPARE(half.value("error").toString(), missing);
+        QCOMPARE(half.value("videos").toArray().size(), 3);
+        QCOMPARE(run({"list", link, "--items", "1-3", "--json"}), 0);
+        QVERIFY(!object().value("incomplete").toBool(true));
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 1);
+        half = object();
+        QVERIFY(!half.value("ok").toBool(true) && half.value("incomplete").toBool());
+        QCOMPARE(half.value("error").toString(), missing);
+        QCOMPARE(half.value("videos").toArray().size(), 3);
+        QVERIFY(studio.has("a", ".opus") && studio.has("b", ".opus") && studio.has("c", ".opus"));
+        QVERIFY(process.readAllStandardError().contains("Going on with the 3 videos"));
+        // One that wasn't found may be in the other half.
+        QCOMPARE(run(QStringList{"get", link, "--items", "7"} + sound), 1);
+        QVERIFY(process.readAllStandardError().contains("Failed: " + missing.toUtf8()));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 0);
+        QVERIFY(!object().value("incomplete").toBool(true));
+        // Where there is nothing, another try finds nothing either.
+        QVERIFY(QDir().mkpath(studio.dir.filePath("empty")));
+        for (const QStringList &arguments : {QStringList{"list"}, QStringList{"get", "--all"}}) {
+            QCOMPARE(run(arguments + QStringList{studio.dir.filePath("empty"), "--json"}), 1);
+            const QJsonObject nothing = object();
+            QVERIFY(!nothing.value("error").toString().isEmpty() && !nothing.value("incomplete").toBool(true));
+        }
+    }
+
+    void commandLineRemembersChannels() {
+        Studio studio;
+        const auto channel = [&](int first, int last) {
+            QByteArray lines;
+            for (int i = last; i >= first; --i)
+                lines += listed("v" + QString::number(i), "Video " + QString::number(i), onTab("videos"));
+            studio.touch("list.jsonl", lines + listed("s", "Kurz", onTab("shorts")));
+        };
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_STATE_HOME", studio.dir.filePath("state"));
+        process.setProcessEnvironment(environment);
+        const QString link = "https://www.youtube.com/@kanal", calls = studio.dir.filePath("bin/calls"), lists = studio.dir.filePath("cache/omatranscribe/lists");
+        QByteArray output, errors;
+        const auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            const bool ended = process.waitForFinished(15000);
+            output = process.readAllStandardOutput();
+            errors = process.readAllStandardError();
+            return ended ? process.exitCode() : -1;
+        };
+        const auto partly = [&] { return read(calls).trimmed().split('\n').last().contains("--playlist-items 1:30 "); };
+
+        channel(1, 100);
+        QCOMPARE(run({"list", link, "--json"}), 0);
+        QVERIFY(!partly());
+        const QByteArray whole = output;
+        QCOMPARE(QJsonDocument::fromJson(whole).object().value("videos").toArray().size(), 101);
+        // The same to the letter, whether it was remembered or not.
+        QCOMPARE(run({"list", link + "/", "--json"}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output, whole);
+        channel(1, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 103);
+        QVERIFY(output.startsWith("1\t00:01:00\thttps://www.youtube.com/watch?v=v102\tVideo 102\n") && output.contains("\n103\t"));
+        // What is gone from further down shows when all is read.
+        channel(11, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QCOMPARE(output.count('\n'), 103);
+        // Until then a number still means the same video to all commands.
+        channel(11, 80);
+        studio.touch("list.jsonl", listed("v102", "Video", onTab("videos")) + listed("v101", "Video", onTab("videos")) + read(studio.dir.filePath("bin/list.jsonl")));
+        QCOMPARE(run({"list", link}), 0);
+        const QByteArray numbered = output.split('\n').value(39);
+        QVERIFY2(numbered.startsWith("40\t"), numbered);
+        QCOMPARE(run({"list", link, "--items", "40"}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output, numbered + '\n');
+        channel(11, 102);
+        QCOMPARE(run({"list", link, "--reload", "--items", "1-2"}), 0);
+        QCOMPARE(output.count('\n'), 2);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+        channel(1, 102);
+        QCOMPARE(run({"list", link, "--reload"}), 0);
+        QCOMPARE(output.count('\n'), 103);
+        channel(11, 102);
+        QCOMPARE(run({"list", link, "--reload"}), 0);
+        QVERIFY(!partly());
+        QCOMPARE(output.count('\n'), 93);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // One tab is that tab alone, and the first few need no more than those.
+        for (const QStringList &other : {QStringList{"list", link + "/shorts"}, {"list", link + "/featured"}, {"list", link, "--items", "1-5"}, {"list", "https://www.youtube.com/playlist?list=PL1"}}) {
+            QCOMPARE(run(other), 0);
+            QVERIFY(!partly());
+            QVERIFY(read(calls).endsWith("-- " + other[1].toUtf8() + '\n'));
+        }
+        QCOMPARE(QDir(lists).entryList(QDir::Files).size(), 1);
+
+        // As far as --items goes is not all of a channel, unless there is no more.
+        QVERIFY(QDir(lists).removeRecursively());
+        QCOMPARE(run({"list", link, "--items", "1-40"}), 0);
+        QVERIFY(!partly() && !QFile::exists(lists));
+        QCOMPARE(output.count('\n'), 40);
+        QCOMPARE(run({"list", link, "--items", "1-500"}), 0);
+        QCOMPARE(output.count('\n'), 93);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // Nor is half of one remembered, or taken for what is left of it.
+        studio.touch("kill-list");
+        channel(95, 102);
+        QCOMPARE(run({"list", link}), 1);
+        QVERIFY(errors.contains("The list is incomplete"));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/kill-list")));
+        channel(11, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // Ctrl+C while it looks for what is new shows nothing.
+        studio.touch("hang-list");
+        const int before = studio.calls();
+        process.start(OMATRANSCRIBE_BINARY, {"list", link});
+        QTRY_COMPARE_WITH_TIMEOUT(studio.calls(), before + 1, 10000);
+        ::kill(pid_t(process.processId()), SIGINT);
+        QVERIFY(process.waitForFinished(5000));
+        QCOMPARE(process.exitCode(), 1);
+        QVERIFY(process.readAllStandardOutput().isEmpty() && process.readAllStandardError().contains("Stopped"));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-list")));
+
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+        QCOMPARE(run(QStringList{"get", link, "--items", "92-"} + sound), 0);
+        QVERIFY(read(calls).contains("--playlist-items 1:30 -- " + link.toUtf8() + "\n--ignore-config"));
+        QCOMPARE(output.count(".opus\n"), 2);
+        const int listed = int(read(calls).count("--playlist-items 1:30 "));
+        QCOMPARE(run(QStringList{"get", link, "--items", "92-", "--reload"} + sound), 0);
+        QCOMPARE(int(read(calls).count("--playlist-items 1:30 ")), listed);
+        QCOMPARE(run(QStringList{"get", "https://youtu.be/v50", "--reload"} + sound), 2);
+    }
+
     void commandLineTakesFiles() {
         Studio studio;
         const QString own = studio.dir.filePath("own"), one = studio.record("1.wav");
@@ -3719,6 +4976,41 @@ private slots:
         QVERIFY(files[0].toObject().value("file").toString().endsWith("/own/1.wav") && files[0].toObject().value("url").isNull());
         QCOMPARE(files[1].toObject().value("status").toString(), QString("failed"));
         QVERIFY(files[1].toObject().value("file").toString().endsWith("/own/broken.mp3"));
+    }
+
+    void commandLineReadsTheHistoryWhenNeeded() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        const QString home = studio.dir.filePath("home"), history = home + "/.local/state/omatranscribe/history.jsonl";
+        const QString folder = home + "/Downloads/Omatranscribe/Kanal [@k]";
+        QVERIFY(QDir().mkpath(folder) && write(folder + "/Video a [a].md", "---\nurl: \"https://www.youtube.com/watch?v=a\"\n---\n"));
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("HOME", home);
+        process.setProcessEnvironment(environment);
+        const auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+
+        // The plain list doesn't say what was done, so it doesn't look for it.
+        QCOMPARE(run({"list", link}), 0);
+        QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
+        QVERIFY(!QFile::exists(history));
+        // Single links are fetched whatever was done before, and only add to it.
+        QCOMPARE(run({"get", "https://youtu.be/b", "https://youtu.be/c", "--no-transcript", "--audio"}), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QCOMPARE(lines(history), 2);
+        QVERIFY(!read(history).contains("looked_through"));
+        // The first that does say it still finds what is in the folder, also in one further down.
+        QCOMPARE(run({"list", link, "--json"}), 0);
+        const QJsonArray videos = QJsonDocument::fromJson(process.readAllStandardOutput()).object().value("videos").toArray();
+        QCOMPARE(videos.size(), 3);
+        QCOMPARE(videos[0].toObject().value("done").toArray(), QJsonArray{"md"});
+        QCOMPARE(videos[1].toObject().value("done").toArray(), QJsonArray{"audio"});
+        QVERIFY(read(history).contains("looked_through"));
     }
 
     void commandLineUsesALogin() {
@@ -4440,15 +5732,23 @@ private slots:
         // Its audio had arrived, so without a transcript nothing is left to do.
         backend.setTranscript(false);
         backend.setAudio(true);
-        QCOMPARE(backend.list()->ticked(), 0);
+        QTRY_COMPARE(backend.list()->ticked(), 0);
         QVERIFY(!start->isEnabled());
         backend.setTranscript(true);
-        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
+        QTRY_COMPARE(backend.list()->tickedPlaces(), QList<int>{1});
 
-        // Loading it again shows what is new.
+        // Loading it again shows what is new, and says so when it broke off.
         studio.list({"new", "a", "b", "c"});
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        QVERIFY(!find("listIncomplete")->isVisible());
         QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
         QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QTRY_VERIFY(find("listIncomplete")->isVisible());
+        QCOMPARE(backend.list()->total(), 4);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(!find("listIncomplete")->isVisible());
         QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 2, 3}));
         QVERIFY(find("reloadButton")->isVisible() && backend.voices().isEmpty());
         studio.list({"a", "b", "c"});

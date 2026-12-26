@@ -90,6 +90,7 @@
   "less than a minute left": "less than a minute left",
   "Link to a video, playlist or channel": "Link to a video, playlist or channel",
   "Live": "Live",
+  "Loading broke off, so videos may be missing here. Reload to try again.": "Loading broke off, so videos may be missing here. Reload to try again.",
   "Loading the list": "Loading the list",
   "Looking up the link": "Looking up the link",
   "Manage the models…": "Manage the models…",
@@ -105,6 +106,7 @@
   },
   "Naming": "Naming",
   "No browser is signed in to YouTube.": "No browser is signed in to YouTube.",
+  "No connection, trying again soon": "No connection, trying again soon",
   "No other transcript has an unnamed main voice": "No other transcript has an unnamed main voice",
   "No sound in it": "No sound in it",
   "Nobody says that.": "Nobody says that.",
@@ -232,5 +234,6 @@
   "Your own file or folder": "Your own file or folder",
   "YouTube login": "YouTube login",
   "YouTube no longer accepts the login from %1. Open YouTube there once, then try again.": "YouTube no longer accepts the login from %1. Open YouTube there once, then try again.",
-  "yt-dlp gave no details about this video.": "yt-dlp gave no details about this video."
+  "yt-dlp gave no details about this video.": "yt-dlp gave no details about this video.",
+  "yt-dlp ended before it was done.": "yt-dlp ended before it was done."
 }

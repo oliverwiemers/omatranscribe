@@ -54,6 +54,7 @@ ApplicationWindow {
         switch (backend.stage) {
         case "LookingUp": return qsTr("Looking up the link")
         case "Pausing": return qsTr("A short pause, so that YouTube doesn't block")
+        case "Offline": return qsTr("No connection, trying again soon")
         case "Downloading": return qsTr("Downloading")
         case "FetchingModel": return qsTr("Downloading the speech models, just this once")
         case "Preparing": return qsTr("Preparing the sound")
@@ -930,6 +931,14 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         visible: backend.stage === "Listing"
                         indeterminate: true
+                    }
+                    Label {
+                        objectName: "listIncomplete"
+                        Layout.fillWidth: true
+                        visible: backend.listIncomplete
+                        text: qsTr("Loading broke off, so videos may be missing here. Reload to try again.")
+                        color: theme.warningText
+                        wrapMode: Text.Wrap
                     }
                     RowLayout {
                         Layout.leftMargin: -8

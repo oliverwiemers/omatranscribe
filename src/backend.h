@@ -4,9 +4,11 @@
 #include <QObject>
 #include <QSettings>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <memory>
 
+#include "background.h"
 #include "collection.h"
 #include "history.h"
 #include "job.h"
@@ -52,7 +54,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString outputDirectory READ outputDirectory NOTIFY optionsChanged)
     Q_PROPERTY(bool running READ running NOTIFY jobChanged)
     // One word per Job::Stage, which the window puts into the user's language.
-    // With a list there are also Listing, Listed, and Pausing between two videos.
+    // With a list there are also Listing, Listed, and Pausing between two videos,
+    // or Offline while the network is gone.
     Q_PROPERTY(QString stage READ stage NOTIFY jobChanged)
     Q_PROPERTY(double progress READ progress NOTIFY jobChanged)
     Q_PROPERTY(QString title READ title NOTIFY jobChanged)
@@ -67,6 +70,8 @@ class Backend : public QObject {
     // It is of the user's own files.
     Q_PROPERTY(bool listOfFiles READ listOfFiles NOTIFY listChanged)
     Q_PROPERTY(QString listTitle READ listTitle NOTIFY listChanged)
+    // Loading it broke off, so there may be more than it shows.
+    Q_PROPERTY(bool listIncomplete READ listIncomplete NOTIFY listChanged)
     // Where its videos go, inside the output directory.
     Q_PROPERTY(QString listFolder READ listFolder NOTIFY listChanged)
     // How the list is getting on, as { position, count, saved, skipped, failed, left, index };
@@ -135,7 +140,7 @@ public:
     // Not remembered: an account shouldn't be put to use unasked.
     void setLogin(const QString &key);
 
-    bool running() const { return m_job.running() || m_second.running() || m_queue.running() || m_reader.running(); }
+    bool running() const { return working() || (m_compared == Compared::UnderWay && (m_loadingShows || startsNext())); }
     QString stage() const;
     double progress() const { return m_queue.state() == Queue::Pausing ? -1 : job().progress(); }
     QString title() const;
@@ -147,6 +152,7 @@ public:
     VideoList *list() { return &m_list; }
     bool listed() const { return !m_listUrl.isEmpty() || !m_listFiles.isEmpty(); }
     bool listOfFiles() const { return !m_listFiles.isEmpty() || isLocal(m_listUrl); }
+    bool listIncomplete() const { return listed() && m_reader.failure().isEmpty() && !m_reader.gap().isEmpty(); }
     QString listTitle() const { return m_listFiles.isEmpty() ? m_reader.collection().title : tr("Chosen files"); }
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;
@@ -230,20 +236,34 @@ signals:
     void problem(const QString &message);
 
 private:
+    // Whether the ticks go by what is in the list's folder.
+    enum class Compared { No, UnderWay, Yes };
+    struct Comparison;
+
+    // Something is being got, or a list read from its site.
+    bool working() const { return m_job.running() || m_second.running() || m_queue.running() || m_reader.running(); }
+    // Someone wants the list started, which has to wait for its folder.
+    bool startsNext() const { return m_startsNext || m_resuming; }
     // The one that is at it, or was last.
     const Job &job() const { return listed() ? *m_queue.job() : m_job; }
     // Reading the list is the last thing that happened, and it went wrong. There
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url, const QStringList &files = {}, bool anew = false);
-    void startList(const QList<int> &places);
+    void startList(const QList<int> &places, const JobOptions &options, const std::shared_ptr<const SavedFiles> &justRead = {});
+    // Takes note of what is in these folders, unless it did before.
+    void learnFrom(const QStringList &folders);
     void findUnfinished();
-    bool wasDone(const Run &run, const ListedVideo &video) const;
     // Makes room for another link or list.
     void forgetList();
     void clearVoices();
     void nameNext();
-    void compareList();
+    // Finds out what of the list is done. Until that is known none of it can be
+    // started; loading tells to show it as such at once.
+    void compareList(bool loading = false);
+    void readListFolder();
+    void compared(Comparison &found);
+    void stopComparing();
     const History::Entry *historyOf(const QString &link) const;
     // Everything asked for has come to an end, one way or the other.
     void ended();
@@ -283,4 +303,18 @@ private:
     int m_namedCount = 0;
     // Keeps the app alive while a job runs on after its window closed.
     std::unique_ptr<QEventLoopLocker> m_keepRunning;
+
+    // Folders may hold thousands of transcripts, so they are read beside the
+    // window. The history comes first, because the others go by it.
+    QStringList m_toLearn;
+    Compared m_compared = Compared::No;
+    JobOptions m_comparedWith;
+    // It takes long enough to be worth telling.
+    bool m_loadingShows = false;
+    QTimer m_patience;
+    // What was asked for meanwhile: to start what is ticked, or to go on with this.
+    bool m_startsNext = false;
+    std::unique_ptr<Run> m_resuming;
+    // Last, so that they have ended before anything else here is gone.
+    Background m_learning, m_seeking, m_comparing;
 };

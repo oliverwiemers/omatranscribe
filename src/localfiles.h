@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QStringList>
+#include <atomic>
 
 #include "videoinfo.h"
 
@@ -31,3 +32,9 @@ bool looksLikeMedia(const QString &path);
 QStringList ffprobeArguments(const QString &path);
 // What ffprobe says about the file. Its title is the name it has.
 Probe readFileProbe(const QByteArray &json, const QString &path);
+// The same without ffprobe, which takes far longer to start than to look. For
+// any thread; gives up soon once cancelled is set. A file that only leads to
+// others, as a playlist does, is not followed and can't be read.
+Probe readFile(const QString &path, const std::atomic<bool> &cancelled);
+// Whether the libraries for that are there. Loads them, which takes a moment.
+bool canReadFiles();

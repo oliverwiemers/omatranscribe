@@ -72,7 +72,7 @@ void TranscriptSearch::refresh() {
         return show(terms, {});
     }
     auto found = std::make_shared<QList<Found>>();
-    m_background.start([found, terms, folder = m_folder](const std::atomic<bool> &cancel) { *found = searchTranscripts(folder, terms, cancel); },
+    m_background.start([found, terms, folder = m_folder](const std::atomic<bool> &cancel) { *found = searchTranscripts(folder, terms, cancel, kMostRows); },
                        [this, found, terms] { show(terms, *found); });
     emit changed();
 }
@@ -86,7 +86,7 @@ void TranscriptSearch::show(const SearchTerms &terms, const QList<Found> &found)
     for (int i = 0; i < found.size(); ++i) {
         for (int j = 0; j < found[i].passages.size() && m_rows.size() < kMostRows; ++j)
             m_rows << Row{i, j};
-        m_passages += int(found[i].passages.size());
+        m_passages += int(found[i].count);
     }
     endResetModel();
     emit changed();

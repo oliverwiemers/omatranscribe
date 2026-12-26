@@ -8,7 +8,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -257,16 +256,26 @@ QStringList channelTabs(const QString &url) {
     return tabs;
 }
 
-CollectionReader::CollectionReader(const QString &ytDlp, const QString &ffprobe, QObject *parent)
-    : QObject(parent), m_ytDlp(ytDlp), m_ffprobe(ffprobe) {}
+CollectionReader::CollectionReader(const QString &ytDlp, QObject *parent) : QObject(parent), m_ytDlp(ytDlp) {
+    // Whatever the processor has: mostly they wait for the disk.
+    m_pool.setMaxThreadCount(12);
+}
+
+CollectionReader::~CollectionReader() {
+    if (m_abandoned)
+        *m_abandoned = true;
+    m_pool.clear();
+}
 
 void CollectionReader::begin(int most) {
     m_collection = {};
     m_failure.clear();
+    m_gap.clear();
     m_most = most;
     m_tabs.clear();
     m_lists = nullptr;
     m_before.reset();
+    m_abandoned.reset();
     m_onlyLists = m_stopped = m_wantsLogin = false;
 }
 
@@ -307,7 +316,9 @@ void CollectionReader::walk() {
             m_files << m_inFolder;
             m_folder.reset();
         } else if (m_paths.isEmpty()) {
-            return QStandardPaths::findExecutable(m_ffprobe).isEmpty() ? endFiles(tr("%1 isn't installed.").arg("ffmpeg")) : nextFile();
+            m_begun = m_taken = 0;
+            m_abandoned = std::make_shared<std::atomic<bool>>(false);
+            return readFiles();
         } else if (const QString path = m_paths.takeFirst(); QFileInfo(path).isDir()) {
             m_inFolder.clear();
             m_folder = std::make_unique<QDirIterator>(path, QDir::Files, QDirIterator::Subdirectories);
@@ -320,18 +331,45 @@ void CollectionReader::walk() {
     QTimer::singleShot(0, this, &CollectionReader::walk);
 }
 
-void CollectionReader::nextFile() {
-    if (m_stopped || m_files.isEmpty() || (m_most > 0 && m_collection.videos.size() >= m_most))
-        return endFiles();
-    const QString path = m_files.takeFirst();
-    m_command.start(m_ffprobe, ffprobeArguments(path), [this, path](bool, const QByteArray &output, const QString &) {
-        if (!m_stopped && m_collection.add(readFileProbe(output, path)))
+// Several at once, for a disk that has to fetch them first. They are taken in
+// their order all the same, so that of two that are alike the same one stays.
+void CollectionReader::readFiles() {
+    const auto wanted = [this] { return m_most > 0 ? m_most - m_collection.videos.size() : m_files.size(); };
+    while (wanted() > 0 && m_ready.contains(m_taken)) {
+        if (m_collection.add(m_ready.take(m_taken++)))
             emit grew();
-        nextFile();
-    });
+        if (m_stopped)
+            return; // stop() sees to the end
+    }
+    if (wanted() <= 0 || m_taken == m_files.size())
+        return endFiles();
+    // Enough that no thread has to wait for this one.
+    const qsizetype most = std::min<qsizetype>(wanted(), 4 * m_pool.maxThreadCount());
+    for (; m_begun < m_files.size() && m_begun - m_taken < most; ++m_begun)
+        m_pool.start([this, place = m_begun, path = m_files[m_begun], abandoned = m_abandoned] {
+            const Probe file = readFile(path, *abandoned);
+            if (*abandoned)
+                return;
+            QMetaObject::invokeMethod(
+                this,
+                [this, place, file, abandoned] {
+                    if (*abandoned)
+                        return;
+                    // Known by now, so this doesn't load anything.
+                    if (!canReadFiles())
+                        return endFiles(tr("%1 isn't installed.").arg("ffmpeg"));
+                    m_ready.insert(place, file);
+                    readFiles();
+                },
+                Qt::QueuedConnection);
+        });
 }
 
 void CollectionReader::endFiles(const QString &failure) {
+    if (m_abandoned)
+        *m_abandoned = true;
+    m_pool.clear();
+    m_ready.clear();
     m_folder.reset();
     m_readingFiles = false;
     m_failure = !failure.isEmpty()                 ? failure
@@ -350,18 +388,20 @@ void CollectionReader::start(const QString &url, const Login &login, int most) {
     read({url}, login);
 }
 
-void CollectionReader::startWhole(const QString &url, const Login &login, const KnownLists *lists, bool anew) {
+void CollectionReader::startWhole(const QString &url, const Login &login, const KnownLists *lists, bool anew, int most) {
     const QStringList tabs = channelTabs(url);
     if (tabs.isEmpty())
-        return start(url, login);
+        return start(url, login, most);
     if (running())
         return;
-    begin(0);
+    begin(most);
     m_tabs = tabs;
     m_login = login;
     m_lists = lists;
     m_before = std::make_unique<Collection>();
-    if (anew || !lists || !lists->read(url, m_before.get(), &m_whole))
+    // The very newest are in the same places in both, and there sooner like this.
+    const bool fewest = most > 0 && most <= kNewest;
+    if (anew || fewest || !lists || !lists->read(url, m_before.get(), &m_whole))
         m_before.reset();
     readAll();
 }
@@ -376,34 +416,60 @@ void CollectionReader::readAll() {
     read(m_tabs, m_login);
 }
 
-bool CollectionReader::keep(const QString &errors) {
-    for (const QString &line : errors.split('\n'))
-        if ((line.startsWith("ERROR: ") && !line.contains("does not have a")) || line.contains("Incomplete data") || line.contains("Unable to download"))
-            return false;
+// The exit code alone doesn't tell: yt-dlp also fails for a tab that a channel
+// doesn't have, which hides nothing, and only warns when YouTube keeps sending
+// half a page, after which it leaves out the rest of the tab. What it tried
+// again with success is no gap.
+QString CollectionReader::gapIn(bool ok, const QString &errors) const {
+    bool lacksTab = false;
+    for (const QString &line : errors.split('\n')) {
+        if (line.startsWith("ERROR: ") && line.contains("does not have a"))
+            lacksTab = true;
+        else if (line.startsWith("ERROR: "))
+            return ytDlpError(line);
+        else if (line.contains("Incomplete data received. Giving up"))
+            return line.section("] ", -1);
+    }
+    if (m_command.wasKilled())
+        return tr("yt-dlp ended before it was done.");
+    if (ok || (lacksTab && !errors.contains("Traceback (most recent call last)")))
+        return {};
+    const QString last = ytDlpError(errors);
+    return lacksTab || last.isEmpty() ? tr("yt-dlp ended before it was done.") : last;
+}
+
+bool CollectionReader::keep() {
+    if (!m_gap.isEmpty())
+        return false;
     if (m_before) {
         Collection now;
         if (!bringUpToDate(*m_before, m_collection, kNewest, &now))
             return false;
         m_collection = now;
     }
-    if (m_lists)
+    // As many as were asked for may not be all.
+    if (m_lists && (m_before || !hasEnough()))
         m_lists->write(m_tabs.first(), m_collection, m_whole);
     return true;
 }
 
 void CollectionReader::read(const QStringList &urls, const Login &login) {
+    m_gap.clear();
     const QString url = urls.first();
     QStringList arguments = ytDlpBasics() + loginArguments(login, url) + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j"};
     if (m_before)
         arguments << "--playlist-items" << QString("1:%1").arg(kNewest);
     m_command.start(
         m_ytDlp, arguments + QStringList{"--"} + urls,
-        [this, url, login](bool, const QByteArray &, const QString &errors) {
+        [this, url, login](bool ok, const QByteArray &, const QString &errors) {
+            // Stopped by whoever asked, or here because that was enough.
+            if (!m_stopped && !hasEnough())
+                m_gap = gapIn(ok, errors);
             const bool isGood = !m_stopped && loginProblem(login, errors).isEmpty();
             if (m_before && !isGood)
                 m_collection = *m_before;
             const bool some = !m_collection.videos.isEmpty();
-            if (some && isGood && !m_tabs.isEmpty() && !keep(errors) && m_before) {
+            if (some && isGood && !m_tabs.isEmpty() && !keep() && m_before) {
                 m_before.reset();
                 return readAll();
             }
@@ -414,27 +480,29 @@ void CollectionReader::read(const QStringList &urls, const Login &login) {
                 m_failure = m_collection.videos.isEmpty() ? tr("Stopped") : QString();
             else if (const QString problem = loginProblem(login, errors); !problem.isEmpty())
                 m_failure = problem;
-            // One tab of a channel can fail and the others not.
+            // What did arrive can be used, whatever is missing.
             else if (!m_collection.videos.isEmpty())
                 m_failure.clear();
             else if (m_onlyLists)
                 m_failure = tr("This page lists playlists. Paste the link of one of them.");
             else if (errors.contains("ERROR: "))
                 m_failure = ytDlpError(errors);
+            else if (!m_gap.isEmpty())
+                m_failure = m_gap;
             else
                 m_failure = tr("There are no videos on this page.");
             m_wantsLogin = !m_failure.isEmpty() && !m_stopped && !login && ::wantsLogin(url, errors);
             emit ended();
         },
         [this](const QByteArray &line) {
-            if (m_most > 0 && m_collection.videos.size() >= m_most)
+            if (hasEnough())
                 return;
             // The "Playlists" tab of a channel.
             if (line.contains("\"ie_key\": \"YoutubeTab\""))
                 m_onlyLists = true;
             else if (m_collection.add(line) && !m_before)
                 emit grew();
-            if (m_most > 0 && m_collection.videos.size() >= m_most)
+            if (hasEnough())
                 m_command.stop();
         });
 }
@@ -450,4 +518,7 @@ void CollectionReader::restore(const Collection &collection) {
 void CollectionReader::stop() {
     m_stopped = true;
     m_command.stop();
+    // Without waiting for the threads, which may be held up by a slow disk.
+    if (m_readingFiles && m_abandoned && !m_abandoned->exchange(true))
+        QTimer::singleShot(0, this, [this] { endFiles(); });
 }
