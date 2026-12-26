@@ -74,6 +74,20 @@ void inParallel(qsizetype count, const std::atomic<bool> &cancel, const std::fun
         each->wait();
 }
 
+// The paragraphs of a transcript that have the words, and nothing in one that
+// can't be read.
+Found searchedIn(const QString &path, const SearchTerms &terms) {
+    Found found;
+    if (!readTranscript(path, &found.transcript).isEmpty() || !terms.isIn(found.transcript.body))
+        return {};
+    for (const Passage &passage : passagesIn(found.transcript))
+        if (terms.isIn(passage.text))
+            found.passages << passage;
+    found.transcript.body.clear();
+    found.count = found.passages.size();
+    return found;
+}
+
 } // namespace
 
 QStringList transcriptsIn(const QString &folder) {
@@ -204,7 +218,10 @@ QString SearchTerms::excerpt(const QString &text, int size) const {
     return (from > 0 ? "…" : "") + text.mid(from, to - from) + (to < text.size() ? "…" : "");
 }
 
-QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, const std::atomic<bool> &cancel) {
+QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, const std::atomic<bool> &cancel,
+                               qsizetype most) {
+    if (terms.isEmpty())
+        return {};
     // The folders of lists are named like files, and there is nothing below
     // them. Whoever saves right into their home folder isn't kept waiting.
     QStringList folders{folder};
@@ -219,15 +236,11 @@ QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, 
         paths << each;
 
     std::vector<Found> all(paths.size());
+    std::atomic<qsizetype> kept{0};
     inParallel(paths.size(), cancel, [&](qsizetype i) {
-        SavedTranscript transcript;
-        if (terms.isEmpty() || !readTranscript(paths.at(i), &transcript).isEmpty() || !terms.isIn(transcript.body))
-            return;
-        for (const Passage &passage : passagesIn(transcript))
-            if (terms.isIn(passage.text))
-                all[i].passages << passage;
-        transcript.body.clear();
-        all[i].transcript = transcript;
+        all[i] = searchedIn(paths.at(i), terms);
+        if ((kept += all[i].count) > most)
+            all[i].passages = {};
     });
     if (cancel)
         return {};
@@ -235,14 +248,24 @@ QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, 
     QList<Found> found;
     QSet<QString> known; // a video can be in several lists
     for (Found &each : all) {
-        if (each.passages.isEmpty() || known.contains(idIn(each.transcript.path)))
+        if (each.count == 0 || known.contains(idIn(each.transcript.path)))
             continue;
         known << idIn(each.transcript.path);
         found << std::move(each);
     }
     std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) {
-        return std::pair(a.passages.size(), a.transcript.published) > std::pair(b.passages.size(), b.transcript.published);
+        return std::pair(a.count, a.transcript.published) > std::pair(b.count, b.transcript.published);
     });
+    // Those that come first are read once more if theirs weren't kept. By now
+    // they may have changed, or be gone.
+    qsizetype first = 0;
+    for (qsizetype rows = 0; first < found.size() && rows < most; ++first)
+        rows += found[first].count;
+    inParallel(first, cancel, [&, each = found.data()](qsizetype i) {
+        if (each[i].passages.isEmpty())
+            each[i] = searchedIn(each[i].transcript.path, terms);
+    });
+    found.removeIf([](const Found &each) { return each.count == 0; });
     return found;
 }
 

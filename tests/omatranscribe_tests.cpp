@@ -1739,6 +1739,27 @@ private slots:
                 found << std::tuple(each.passages.size(), each.transcript.published, each.transcript.path);
             QCOMPARE(found, expected);
             QCOMPARE(found.isEmpty(), text == QByteArray("niemals"));
+
+            // With only so many wanted, the first come with theirs and the rest
+            // is counted.
+            const QList<Found> all = searchTranscripts(dir.path(), terms, go);
+            for (const int most : {1, 10, 100}) {
+                const QList<Found> some = searchTranscripts(dir.path(), terms, go, most);
+                QCOMPARE(some.size(), all.size());
+                qsizetype rows = 0, held = 0;
+                for (qsizetype i = 0; i < all.size(); ++i) {
+                    QCOMPARE(some[i].transcript.path, all[i].transcript.path);
+                    QCOMPARE(some[i].count, all[i].passages.size());
+                    held += some[i].passages.size();
+                    if (rows >= most)
+                        continue;
+                    QCOMPARE(some[i].passages.size(), all[i].passages.size());
+                    for (qsizetype j = 0; j < all[i].passages.size(); ++j, ++rows)
+                        QCOMPARE(some[i].passages[j].text, all[i].passages[j].text);
+                }
+                // No more of them than twice what was wanted, and a transcript.
+                QVERIFY2(held <= 2 * most + 4, qPrintable(QString::number(held)));
+            }
         }
     }
 
