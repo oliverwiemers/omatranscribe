@@ -11,6 +11,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSocketNotifier>
+#include <QUrl>
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -21,6 +22,7 @@
 #include "collection.h"
 #include "history.h"
 #include "job.h"
+#include "knownlists.h"
 #include "library.h"
 #include "localfiles.h"
 #include "modelstore.h"
@@ -70,9 +72,9 @@ Without --json, get prints the path of each file it saved, the transcripts
 first. Progress and errors go to stderr.
 
 Playlists and channels:
-  omatranscribe list URL [--items LIST] [--json]
+  omatranscribe list URL [--items LIST] [--reload] [--json]
   omatranscribe get URL --items 1-10,15
-  omatranscribe get URL --all [--again]
+  omatranscribe get URL --all [--again] [--reload]
 The numbers are those that list shows; a channel starts with its newest video.
 Each playlist or channel gets a folder of its own inside --output-dir, with an
 index.md that links every transcript in it. Videos that are already there are
@@ -86,6 +88,9 @@ What was done before is remembered, wherever its files are now: a video whose
 transcript was moved, deleted or saved to another folder is left out too. --again
 takes those as well. With --json, list says for each video in which formats it
 was "done". A link to one video always means that one.
+The list of a channel is remembered too, and only what is new is asked for. All
+of it is read again once a week, or with --reload: only then does it show which
+of the older videos were deleted or renamed.
 
 Your own files:
   omatranscribe get interview.m4a talk.mp4
@@ -317,6 +322,18 @@ QString listProblem(const CollectionReader &reader) {
     return !reader.failure().isEmpty() ? reader.failure() : reader.gap().isEmpty() ? QString() : "The list is incomplete: " + reader.gap();
 }
 
+// A whole channel is only asked for what is new since it was last read, as in the
+// window. A link to one of its tabs, or to its front page, means that alone here,
+// and is read as it is.
+void startList(CollectionReader *reader, const QString &url, const Login &login, int most, bool anew) {
+    static const KnownLists lists;
+    const QString channel = channelOf(url);
+    if (!channel.isEmpty() && QUrl(url).path(QUrl::FullyEncoded).section('/', 0, -1, QString::SectionSkipEmpty) == channel.mid(1))
+        reader->startWhole(url, login, &lists, anew, anew ? 0 : most);
+    else
+        reader->start(url, login, most);
+}
+
 const char *const kLoginHint = " It may work with a login: add --browser NAME. omatranscribe browsers shows the names.";
 
 // The login that --browser asks for, or what is wrong with that.
@@ -335,7 +352,7 @@ QString readLogin(const QCommandLineParser &parser, Login *login) {
 }
 
 int runJob(const JobOptions &options, bool json);
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json);
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool anew, bool json);
 
 int get(const QStringList &arguments) {
     QCommandLineParser parser;
@@ -347,6 +364,7 @@ int get(const QStringList &arguments) {
                        {"items", "", "list"},
                        {"all", ""},
                        {"again", ""},
+                       {"reload", ""},
                        {"browser", "", "name"},
                        {"output-dir", "", "dir"},
                        {"format", "", "list", "md"},
@@ -370,6 +388,8 @@ int get(const QStringList &arguments) {
         return mistake("--items and --all take one playlist, channel or folder");
     if (parser.isSet("again") && !many)
         return mistake("--again goes with --items or --all; a single one is done again anyway");
+    if (parser.isSet("reload") && !many)
+        return mistake("--reload goes with --items or --all");
     Items items;
     if (many && !items.read(parser.isSet("items") ? parser.value("items") : "1-"))
         return mistake("--items takes numbers like 1-10,15");
@@ -409,7 +429,7 @@ int get(const QStringList &arguments) {
     if (const QString problem = readLogin(parser, &options.login); !problem.isEmpty())
         return mistake(problem);
     if (many || links.size() > 1)
-        return runQueue(options, links, items, parser.isSet("again"), parser.isSet("json"));
+        return runQueue(options, links, items, parser.isSet("again"), parser.isSet("reload"), parser.isSet("json"));
     return runJob(options, parser.isSet("json"));
 }
 
@@ -455,7 +475,7 @@ History historyWith(const QString &outputDirectory) {
     return history;
 }
 
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json) {
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool anew, bool json) {
     History history = historyWith(options.outputDirectory);
     EngineTranscriber transcriber;
     ModelStore models;
@@ -613,7 +633,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     QMetaObject::invokeMethod(&queue, [&] {
         if (links.size() == 1) {
             const QString url = sourceIn(links.constFirst());
-            return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : reader.start(url, options.login, items.most());
+            return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : startList(&reader, url, options.login, items.most(), anew);
         }
         QSet<QString> known;
         collection.sections << QString();
@@ -641,7 +661,7 @@ QJsonArray doneIn(const History::Entry *entry) {
 
 int list(const QStringList &arguments) {
     QCommandLineParser parser;
-    parser.addOptions({{"items", "", "list", "1-"}, {"browser", "", "name"}, {"json", ""}});
+    parser.addOptions({{"items", "", "list", "1-"}, {"browser", "", "name"}, {"reload", ""}, {"json", ""}});
     if (!parser.parse(QStringList{"list"} + arguments))
         return mistake(parser.errorText());
     const QString url = sourceIn(parser.positionalArguments().value(0));
@@ -662,6 +682,10 @@ int list(const QStringList &arguments) {
     int shown = 0;
     // A big channel takes a while, so each is shown as it comes.
     QObject::connect(&reader, &CollectionReader::grew, &reader, [&] {
+        // Stopped while it looks for what is new, it has the list as it was. That
+        // isn't what Ctrl+C asks for.
+        if (reader.stopped())
+            return;
         const Collection &collection = reader.collection();
         for (; shown < collection.videos.size(); ++shown) {
             const ListedVideo &video = collection.videos[shown];
@@ -703,7 +727,7 @@ int list(const QStringList &arguments) {
             print(stderr, (reader.stopped() ? "" : "Failed: ") + failure + (reader.wantsLogin() ? kLoginHint : "") + '\n');
         QCoreApplication::exit(failure.isEmpty() ? 0 : 1);
     });
-    QMetaObject::invokeMethod(&reader, [&] { reader.start(url, login, items.most()); }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(&reader, [&] { startList(&reader, url, login, items.most(), parser.isSet("reload")); }, Qt::QueuedConnection);
     return QCoreApplication::exec();
 }
 
