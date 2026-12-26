@@ -2370,6 +2370,54 @@ private slots:
         QCOMPARE(VideoList::labelOf(Kind::Markdown | Kind::Subtitles | Kind::Sound | Kind::Picture | Kind::SilentPicture), QString("MD · SRT · Audio · Video"));
     }
 
+    // Going on with a list says of thousands what is known already, and each
+    // time everyone who listens looks at the whole list.
+    void videoListOnlyTellsWhatChanged() {
+        VideoList list;
+        const QAbstractItemModelTester tester(&list, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        list.grow(course({"a", "b", "c", "d"}));
+        list.setState(1, VideoList::There);
+        list.setState(2, VideoList::Failed, "Weg");
+        QSignalSpy totals(&list, &VideoList::totalsChanged), current(&list, &VideoList::currentRowChanged), data(&list, &QAbstractItemModel::dataChanged);
+        const auto told = [&] {
+            const bool any = !totals.isEmpty() || !current.isEmpty() || !data.isEmpty();
+            totals.clear();
+            current.clear();
+            data.clear();
+            return any;
+        };
+        for (const VideoList::Finished finished : {VideoList::InPlace, VideoList::Last, VideoList::Hidden}) {
+            list.setFinished(finished);
+            told();
+            list.setState(1, VideoList::There);
+            list.setState(2, VideoList::Failed, "Weg");
+            QVERIFY(!told());
+            QCOMPARE(list.rowCount(), finished == VideoList::Hidden ? 3 : 4);
+        }
+        list.setFinished(VideoList::InPlace);
+        // Another reason is something new, and so is another state.
+        told();
+        list.setState(2, VideoList::Failed, "Privat");
+        QVERIFY(told());
+        QCOMPARE(list.data(list.index(2), VideoList::NoteRole).toString(), QString("Privat"));
+        list.setState(1, VideoList::Working);
+        QVERIFY(told());
+        QCOMPARE(list.currentRow(), 1);
+        list.setState(1, VideoList::There);
+        QVERIFY(told());
+        QCOMPARE(list.done(), 1);
+        // One whose title came to be another may not be among those shown anymore.
+        list.setFilter("video");
+        list.setTitle(2, "Anders");
+        list.setState(2, VideoList::Failed, "Privat");
+        QCOMPARE(list.rowCount(), 3);
+        QCOMPARE(list.placeOf(2), 3);
+        list.setTitle(2, "Video c");
+        list.setState(2, VideoList::Failed, "Privat");
+        QCOMPARE(list.rowCount(), 4);
+        QCOMPARE(list.placeOf(2), 2);
+    }
+
     void videoListPutsFinishedOnesAside() {
         QTemporaryDir dir;
         JobOptions options;

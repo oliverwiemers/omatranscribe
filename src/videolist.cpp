@@ -88,6 +88,10 @@ bool VideoList::isBefore(int place, int other) const {
     return m_finished == Last && done != otherDone ? otherDone : place < other;
 }
 
+bool VideoList::isShown(int place) const {
+    return std::binary_search(m_rows.begin(), m_rows.end(), place, [this](int a, int b) { return isBefore(a, b); });
+}
+
 void VideoList::arrange() {
     QList<int> rows;
     for (int place = 0; place < m_entries.size(); ++place)
@@ -255,6 +259,10 @@ void VideoList::setState(int place, State state, const QString &note) {
     if (place < 0 || place >= m_entries.size())
         return;
     Entry &entry = m_entries[place];
+    // Who goes on with a list skips what is There, which may be thousands. What
+    // follows looks at the whole list, so not for each of those.
+    if (entry.state == state && entry.note == note && !(entry.ticked && state == There) && isShown(place) == matches(entry))
+        return;
     entry.state = state;
     entry.note = note;
     // One that failed stays ticked, to be tried again with the next start.
