@@ -28,7 +28,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
                      : settingsFile,
                  QSettings::IniFormat),
       m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_second(transcriber, models, tools),
-      m_queue(&m_job, &m_second), m_reader(tools.ytDlp, tools.ffprobe),
+      m_queue(&m_job, &m_second), m_reader(tools.ytDlp),
       m_known(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/lists"), m_loginCheck(tools.ytDlp),
       m_history(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/history.jsonl"),
       m_runs(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/unfinished") {
