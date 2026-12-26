@@ -25,9 +25,12 @@
 #include <QTemporaryDir>
 #include <QtTest>
 #include <cmath>
+#include <fcntl.h>
 #include <filesystem>
 #include <signal.h>
 #include <sqlite3.h>
+#include <thread>
+#include <unistd.h>
 
 #include "audio.h"
 #include "backend.h"
@@ -166,6 +169,14 @@ Collection course(const QStringList &ids) {
     return collection;
 }
 
+// Has the list tell what of it is there, or was done before.
+void lookFor(VideoList &list, const Collection &collection, const JobOptions &options, History *history = nullptr) {
+    const SavedFiles files(SavedFiles::folderFor(options.outputDirectory, collection));
+    if (history)
+        history->learn(files);
+    list.compare(collection, options, files, history);
+}
+
 const VideoInfo kTalk{"x", "Say \"hi\": a talk", "Kanal", "https://e.org/x", "2026-12-01", "de", 3723000, 0,
                       {{0, "Start"}, {10000, "Nobody speaks"}, {20000, "End"}}};
 
@@ -268,6 +279,32 @@ struct Studio {
             qWarning("the job never ended");
         return running;
     }
+};
+
+// A transcript of one of the videos in a list, as far as anyone looks into it.
+bool transcribed(const QString &folder, const QString &id) {
+    return QDir().mkpath(folder)
+        && write(folder + "/Video " + id + " [" + id + "].md",
+                 "---\ntitle: \"Video " + id.toUtf8() + "\"\nurl: \"https://www.youtube.com/watch?v=" + id.toUtf8() + "\"\n---\n");
+}
+
+// Holds up whoever opens a file, for as long as wanted: the kernel has them wait
+// until the lease on it is given back, or for 45 seconds.
+class Brake {
+public:
+    explicit Brake(const QString &path) : m_file(::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC)) {
+        signal(SIGIO, SIG_IGN); // which tells that someone waits
+        m_works = fcntl(m_file, F_SETLEASE, F_WRLCK) == 0;
+    }
+    ~Brake() { ::close(m_file); }
+    // Not every file system has leases.
+    bool works() const { return m_works; }
+    bool holds() const { return fcntl(m_file, F_GETLEASE) != F_WRLCK; }
+    void release() const { fcntl(m_file, F_SETLEASE, F_UNLCK); }
+
+private:
+    int m_file;
+    bool m_works;
 };
 
 // A home with browsers in it, for as long as this lives.
@@ -1775,6 +1812,12 @@ private slots:
             QVERIFY2(!there.newest(&found, &key), to);
         }
         QVERIFY(write(path, good));
+        QVERIFY(there.newest(&found, &key) && !there.newest(&found, &key, {key}));
+        // Who found it done doesn't take away what was started since.
+        const QDateTime written = QFileInfo(path).lastModified();
+        QVERIFY(!there.remove(key, written.addSecs(-1)) && there.newest(&found, &key));
+        QVERIFY(there.remove(key, written) && !there.newest(&found, &key));
+        QVERIFY(write(path, good));
         QVERIFY(there.newest(&found, &key) && there.remove(key) && !there.newest(&found, &key));
     }
 
@@ -2259,11 +2302,11 @@ private slots:
         // What is there already needs no tick, until more is wanted of it.
         QVERIFY(QDir(dir.path()).mkdir("Der Kanal [@kanal]"));
         QVERIFY(write(dir.filePath("Der Kanal [@kanal]/x [b].md"), "text") && write(dir.filePath("Der Kanal [@kanal]/x [b].opus"), "x"));
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 2, 4}));
         QCOMPARE(list.data(list.index(1), VideoList::StateRole).toInt(), int(VideoList::There));
         options.formats |= TranscriptFormat::Text;
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
 
         // A login may open members' videos, but isn't one's membership.
@@ -2271,13 +2314,13 @@ private slots:
         members["availability"] = "subscriber_only";
         channel.add(listed("m", "Für Mitglieder", members));
         list.grow(channel);
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         const auto state = [&](int place) { return list.data(list.index(place), VideoList::StateRole).toInt(); };
         list.toggle(5);
         QCOMPARE(state(5), int(VideoList::Unavailable));
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2, 4}));
         options.login = kLogin;
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(state(5), int(VideoList::Open));
         QCOMPARE(state(3), int(VideoList::Unavailable)); // still live
         QCOMPARE(list.data(list.index(5), VideoList::NoteRole).toString(), QString("Members only"));
@@ -2285,7 +2328,7 @@ private slots:
         list.toggle(5);
         QVERIFY(list.tickedPlaces().contains(5));
         options.login = {};
-        list.compare(channel, options);
+        lookFor(list, channel, options);
         QCOMPARE(state(5), int(VideoList::Unavailable));
         QVERIFY(!list.tickedPlaces().contains(5));
 
@@ -2315,7 +2358,7 @@ private slots:
         VideoList list;
         const QAbstractItemModelTester tester(&list, QAbstractItemModelTester::FailureReportingMode::QtTest);
         list.grow(collection);
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         const auto at = [&](int row, int role) { return list.data(list.index(row), role); };
         QCOMPARE(at(1, VideoList::StateRole).toInt(), int(VideoList::Before));
         QCOMPARE(at(1, VideoList::FormatsRole).toString(), QString("MD"));
@@ -2336,18 +2379,18 @@ private slots:
         list.toggle(1);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2}));
         QCOMPARE(list.sections()[0].toMap()["ticked"].toInt(), 2);
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(list.tickedPlaces(), (QList<int>{0, 1, 2}));
         QCOMPARE(list.before(), 2);
         list.tickBefore();
         QCOMPARE(list.tickedPlaces(), (QList<int>{1, 3}));
         list.setState(1, VideoList::Failed, "Weg");
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(1, VideoList::NoteRole).toString(), QString("Weg"));
         list.setState(1, VideoList::Open);
 
         // They go with the finished ones.
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         list.setFinished(VideoList::Last);
         QCOMPARE(list.placeOf(1), 2);
         list.setFinished(VideoList::Hidden);
@@ -2357,14 +2400,14 @@ private slots:
 
         // Another format wasn't done yet.
         options.formats |= TranscriptFormat::Subtitles;
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(1, VideoList::StateRole).toInt(), int(VideoList::Open));
         QCOMPARE(at(1, VideoList::FormatsRole).toString(), QString("MD"));
         QCOMPARE(list.tickedPlaces(), (QList<int>{1, 3}));
         options.formats = TranscriptFormat::Markdown;
         // What is in the folder is there, and known from then on.
         QVERIFY(QDir().mkpath(options.outputDirectory + "/Kurs [PL1]") && write(options.outputDirectory + "/Kurs [PL1]/A [a].md", "text"));
-        list.compare(collection, options, &history);
+        lookFor(list, collection, options, &history);
         QCOMPARE(at(0, VideoList::StateRole).toInt(), int(VideoList::There));
         QCOMPARE(at(0, VideoList::FormatsRole).toString(), QString("MD"));
         QCOMPARE(VideoList::labelOf(Kind::Markdown | Kind::Subtitles | Kind::Sound | Kind::Picture | Kind::SilentPicture), QString("MD · SRT · Audio · Video"));
@@ -2389,7 +2432,7 @@ private slots:
         list.grow(collection);
         QVERIFY(QDir(dir.path()).mkdir("Kurs [PL1]"));
         QVERIFY(write(dir.filePath("Kurs [PL1]/B [b].md"), "text"));
-        list.compare(collection, options);
+        lookFor(list, collection, options);
         QCOMPARE(places(), (Places{0, 2, 3, 4, 1}));
         // The finished ones keep the order of the list among themselves.
         QSignalSpy resets(&list, &QAbstractItemModel::modelReset);
@@ -3072,8 +3115,18 @@ private slots:
         QCOMPARE(speakersIn(read(file("c", ".md"))), (QStringList{"Cy", "Speaker 2"}));
         QVERIFY(read(file("d", ".srt")).contains("Ada: xxx"));
 
-        // Two who become one leave nobody to tell apart.
+        // Two who become one leave nobody to tell apart, also when that was read
+        // just before.
+        const Brake brake(file("d", ".md"));
+        if (brake.works()) {
+            window.setTimestamps(false);
+            QTRY_VERIFY(brake.holds());
+        }
         window.nameVoice(1, "Ada");
+        QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 2, 3}));
+        brake.release();
+        QSignalSpy compared(&window, &Backend::historyChanged);
+        QVERIFY(!brake.works() || compared.wait());
         QCOMPARE(window.list()->withSpeakers(), (QList<int>{0, 2, 3}));
     }
 
@@ -3190,6 +3243,341 @@ private slots:
         QVERIFY(QUrl(opened.urls.first()).toLocalFile().startsWith(studio.folder()));
         later.openVideo(0); // whose file is gone
         QCOMPARE(opened.urls.size(), 1);
+    }
+
+    void historiesOfTwoThreadsBecomeOne() {
+        const QTemporaryDir dir;
+        const QString path = dir.filePath("state/history.jsonl"), folder = dir.filePath("a"), other = dir.filePath("b");
+        const auto knows = [](const History &history, const QString &id) { return history.find({}, "https://www.youtube.com/watch?v=" + id) != nullptr; };
+        QVERIFY(transcribed(folder, "a") && transcribed(other, "b"));
+        History window(path);
+        window.learnFrom(folder);
+        const int before = window.revision();
+
+        // Both went on, and so did another window.
+        History beside = window;
+        QVERIFY(transcribed(folder, "c"));
+        window.learn(SavedFiles(folder));
+        beside.learnFrom(other);
+        QVERIFY(transcribed(folder, "d"));
+        History(path).learn(SavedFiles(folder));
+        QVERIFY(!knows(window, "b") && !knows(beside, "d"));
+        window.takeOver(std::move(beside));
+        for (const char *id : {"a", "b", "c", "d"})
+            QVERIFY2(knows(window, id), id);
+        QVERIFY(window.revision() > before);
+
+        // One that is behind takes nothing back.
+        beside = window;
+        QVERIFY(transcribed(folder, "e"));
+        window.learn(SavedFiles(folder));
+        window.takeOver(std::move(beside));
+        QVERIFY(knows(window, "e"));
+        // Forgotten is forgotten.
+        beside = window;
+        QVERIFY(QFile::remove(path));
+        window.takeOver(std::move(beside));
+        QVERIFY(!knows(window, "a"));
+
+        // A folder that wasn't read to its end is still to be looked through.
+        std::atomic<bool> cancel{true};
+        window.learnFrom(folder, &cancel);
+        QVERIFY(!knows(window, "a") && !QFile::exists(path));
+        cancel = false;
+        window.learnFrom(folder, &cancel);
+        QVERIFY(knows(window, "a"));
+
+        // All at once, each with its own.
+        QStringList ids;
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < 3; ++thread) {
+            const QString own = dir.filePath(QString("own%1").arg(thread));
+            for (int i = 0; i < 40; ++i) {
+                ids << QString("t%1-%2").arg(thread).arg(i);
+                QVERIFY(transcribed(QString("%1/%2").arg(own).arg(i % 4), ids.last()));
+            }
+            threads.emplace_back([history = window, own]() mutable { history.learnFrom(own); });
+        }
+        for (int i = 0; i < 20; ++i) {
+            QVERIFY(transcribed(dir.filePath("w"), QString("w%1").arg(i)));
+            window.learn(SavedFiles(dir.filePath("w")));
+        }
+        for (std::thread &each : threads)
+            each.join();
+        window.refresh();
+        for (const QString &id : std::as_const(ids))
+            QVERIFY2(knows(window, id), qPrintable(id));
+        QVERIFY(knows(window, "w0") && knows(window, "w19") && knows(window, "a"));
+    }
+
+    void whatIsDoneWhileItLearnsIsKept() {
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a"));
+        // One that is elsewhere by now.
+        QVERIFY(transcribed(studio.out + "/more", "b"));
+        const Brake brake(studio.out + "/more/Video b [b].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_VERIFY(brake.holds());
+        const auto known = [&](const QString &id) { return !backend.doneBefore("https://www.youtube.com/watch?v=" + id).isEmpty(); };
+        QVERIFY(!known("b"));
+
+        // A video gets done meanwhile, and another window has one too.
+        backend.start("https://youtu.be/abc123");
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QVERIFY(known("abc123"));
+        QVERIFY(transcribed(studio.dir.filePath("beside"), "z"));
+        History(studio.dir.filePath("history.jsonl")).learn(SavedFiles(studio.dir.filePath("beside")));
+
+        // A list is loading until it is known what was done of it.
+        studio.list({"a", "b", "c"});
+        backend.start(link);
+        QTRY_COMPARE(backend.list()->total(), 3);
+        QTest::qWait(400);
+        QCOMPARE(backend.stage(), QString("Listing"));
+        QVERIFY(backend.running());
+        const int calls = studio.calls();
+        backend.start(link);
+        QCOMPARE(backend.stage(), QString("Listing"));
+        QCOMPARE(studio.calls(), calls);
+
+        brake.release();
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(!backend.running());
+        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{2});
+        QCOMPARE(backend.listFolder(), studio.folder());
+        for (const char *id : {"a", "b", "abc123", "z"})
+            QVERIFY2(known(id), id);
+    }
+
+    void aStartWaitsForTheFolder() {
+        Window w;
+        QVERIFY(w.window);
+        Studio &studio = w.studio;
+        Backend &backend = w.backend;
+        // The first was done before as SRT, and is gone.
+        QVERIFY(write(studio.dir.filePath("history.jsonl"),
+                      "{\"when\":\"2026-12-01T12:00:00\",\"url\":\"https://www.youtube.com/watch?v=a\",\"files\":{\"srt\":\"/gone/a.srt\"}}\n"));
+        QVERIFY(transcribed(studio.folder(), "x"));
+        w.picker.answer = studio.out;
+        backend.chooseFolder();
+        backend.setKeepAudio(false);
+        studio.list({"a", "b"});
+        auto *start = w.find("startButton"), *url = w.find("urlField"), *box = w.find("subtitlesBox");
+        url->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+
+        const Brake brake(studio.folder() + "/Video x [x].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        backend.setMarkdown(false);
+        box->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QVERIFY(backend.subtitles());
+        // Nothing moves for the moment that this mostly takes.
+        QVERIFY(!backend.running() && box->hasActiveFocus());
+        QCOMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(start->isVisible() && start->isEnabled() && !w.find("listLoading")->isVisible());
+        const int calls = studio.calls();
+        w.click(start);
+        QVERIFY(backend.running());
+        QTRY_VERIFY(brake.holds());
+        QTRY_COMPARE(backend.stage(), QString("Listing"));
+        QTRY_VERIFY(w.find("listLoading")->isVisible());
+        QVERIFY(!start->isVisible());
+        QCOMPARE(studio.calls(), calls);
+
+        // The click still counts, and for what is left with the choices of then.
+        w.picker.answer = studio.dir.filePath("elsewhere");
+        backend.chooseFolder();
+        brake.release();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(w.text("summary"), QString("1 saved"));
+        QVERIFY(studio.has("b", ".srt") && !studio.has("a", ".srt"));
+        QVERIFY(!QFile::exists(studio.dir.filePath("elsewhere")));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void whatWasReadForSomethingElseIsForgotten_data() {
+        QTest::addColumn<QString>("what");
+        for (const char *what : {"choice", "folder", "video", "list", "reload", "stop", "stopped start"})
+            QTest::newRow(what) << what;
+    }
+
+    void whatWasReadForSomethingElseIsForgotten() {
+        QFETCH(QString, what);
+        Studio studio;
+        FakePicker picker;
+        picker.answer = studio.dir.filePath("elsewhere");
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a") && transcribed(picker.answer + "/Kurs [PL1]", "b"));
+        studio.list({"a", "b", "c"});
+        Backend backend(&studio.transcriber, studio.models.get(), &picker, studio.tools, settings);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+
+        // As SRT there would be three to get.
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        bool three = false;
+        connect(backend.list(), &VideoList::totalsChanged, this, [&] { three |= backend.list()->ticked() == 3; });
+        backend.setMarkdown(false);
+        backend.setSubtitles(true);
+        QTRY_VERIFY(brake.holds());
+        const int calls = studio.calls();
+        if (what == "choice") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+        } else if (what == "folder") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            backend.chooseFolder();
+        } else if (what == "video") {
+            backend.start("https://www.youtube.com/watch?v=c");
+            QVERIFY(!backend.listed());
+        } else if (what == "list") {
+            backend.take({studio.record("one.wav"), studio.record("two.wav")});
+            QVERIFY(backend.listOfFiles());
+        } else if (what == "reload") {
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            studio.list({"c"});
+            backend.reload();
+        } else {
+            if (what == "stopped start")
+                backend.start(link);
+            QTRY_VERIFY(backend.running());
+            backend.cancel();
+            QVERIFY(!backend.running());
+            QCOMPARE(backend.stage(), QString("Listed"));
+        }
+        brake.release();
+        QTest::qWait(100);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.running(), 10000);
+        if (what == "choice") {
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+        } else if (what == "folder") {
+            QTRY_COMPARE(backend.listFolder(), picker.answer + "/Kurs [PL1]");
+            // The first was done before, in the other folder.
+            QCOMPARE(backend.list()->tickedPlaces(), QList<int>{2});
+        } else if (what == "video") {
+            QCOMPARE(backend.stage(), QString("Done"));
+            QVERIFY(!backend.listed() && backend.listFolder().isEmpty());
+            QCOMPARE(backend.list()->total(), 0);
+        } else if (what == "list") {
+            QCOMPARE(backend.stage(), QString("Listed"));
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+            QCOMPARE(backend.listFolder(), studio.out);
+        } else if (what == "reload") {
+            QCOMPARE(backend.stage(), QString("Listed"));
+            QCOMPARE(backend.list()->tickedPlaces(), QList<int>{0});
+        } else {
+            QCOMPARE(studio.calls(), calls);
+            QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{1, 2}));
+            // It is looked at before anything of it starts.
+            backend.setSubtitles(false);
+            backend.setMarkdown(true);
+            backend.start(link);
+            QVERIFY(backend.running());
+            QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+            QCOMPARE(backend.listProgress()["saved"].toInt(), 2);
+        }
+        QVERIFY(!three);
+    }
+
+    void aWindowClosesWhileItReads_data() {
+        QTest::addColumn<QString>("what");
+        for (const char *what : {"learning", "comparing", "seeking"})
+            QTest::newRow(what) << what;
+    }
+
+    void aWindowClosesWhileItReads() {
+        QFETCH(QString, what);
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a") && transcribed(studio.folder(), "b"));
+        studio.list({"a", "b", "c"});
+        const auto window = [&] { return std::make_unique<Backend>(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings); };
+        std::unique_ptr<Backend> backend;
+        if (what != "learning") {
+            backend = window();
+            backend->start(link);
+            QTRY_COMPARE_WITH_TIMEOUT(backend->stage(), QString("Listed"), 10000);
+        }
+        if (what == "seeking") {
+            Run run;
+            run.url = link;
+            run.collection = course({"a", "b", "c"});
+            run.places = {0, 1, 2};
+            run.options.outputDirectory = studio.out;
+            UnfinishedRuns(studio.dir.filePath("unfinished")).begin(run);
+        }
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        if (what == "comparing")
+            backend->setSpeakers(false);
+        else
+            backend = window();
+        QTRY_VERIFY(brake.holds());
+        // It waits for the thread, which goes no further than it has to.
+        std::thread later([&] { QThread::msleep(50); brake.release(); });
+        backend.reset();
+        later.join();
+
+        backend = window();
+        QTRY_VERIFY(!backend->doneBefore("https://www.youtube.com/watch?v=b").isEmpty());
+        QVERIFY(!backend->doneBefore("https://www.youtube.com/watch?v=a").isEmpty());
+    }
+
+    void goingOnWaitsForTheFolder() {
+        Studio studio;
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nkeepAudio=false\n"));
+        QVERIFY(transcribed(studio.folder(), "a"));
+        Run run;
+        run.url = link;
+        run.collection = course({"a", "b", "c"});
+        run.places = {0, 1};
+        run.options.outputDirectory = studio.out;
+        run.options.keepAudio = false;
+        run.started = QDateTime::currentDateTime().addSecs(-60);
+        studio.list({"a", "b", "c"});
+        UnfinishedRuns(studio.dir.filePath("unfinished")).begin(run);
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        QTRY_COMPARE(backend.unfinished()["done"].toInt(), 1);
+
+        Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        backend.resume();
+        QVERIFY(backend.running());
+        QTRY_VERIFY(brake.holds());
+        QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 1}));
+        // Stopped before it began, there is still as much to go on with.
+        backend.cancel();
+        QVERIFY(!backend.running());
+        QCOMPARE(backend.unfinished()["count"].toInt(), 2);
+        backend.resume();
+        QVERIFY(backend.running());
+        QCOMPARE(studio.calls(), 0);
+        brake.release();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Done"), 10000);
+        QCOMPARE(backend.listProgress()["count"].toInt(), 2);
+        QCOMPARE(backend.listProgress()["skipped"].toInt(), 1);
+        QVERIFY(studio.has("b", ".md") && !studio.has("a", ".md") && !studio.has("c", ".md"));
+        QVERIFY(backend.unfinished().isEmpty());
+        QTest::qWait(50);
+        QVERIFY(backend.unfinished().isEmpty());
     }
 
     void modelsAreManaged() {
@@ -4141,10 +4529,10 @@ private slots:
         // Its audio had arrived, so without a transcript nothing is left to do.
         backend.setTranscript(false);
         backend.setAudio(true);
-        QCOMPARE(backend.list()->ticked(), 0);
+        QTRY_COMPARE(backend.list()->ticked(), 0);
         QVERIFY(!start->isEnabled());
         backend.setTranscript(true);
-        QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
+        QTRY_COMPARE(backend.list()->tickedPlaces(), QList<int>{1});
 
         // Loading it again shows what is new.
         studio.list({"new", "a", "b", "c"});

@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QMap>
 #include <QStringList>
+#include <atomic>
 
 #include "collection.h"
 #include "job.h"
@@ -42,7 +43,9 @@ FrontMatter readFrontMatter(const QString &text);
 // before and is elsewhere or gone by now is up to History.
 class SavedFiles {
 public:
-    explicit SavedFiles(const QString &folder);
+    // Reads the top of every transcript in it, which takes seconds when there
+    // are thousands. Told to cancel, it stops, and then has only some of them.
+    explicit SavedFiles(const QString &folder, const std::atomic<bool> *cancel = nullptr);
 
     // The newest of each format, Markdown first.
     QStringList transcripts(const ListedVideo &video) const;

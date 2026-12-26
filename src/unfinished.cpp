@@ -102,8 +102,9 @@ void UnfinishedRuns::begin(const Run &run) {
         return;
     m_lock = std::make_unique<QLockFile>(path(m_current) + ".lock");
     m_lock->setStaleLockTime(0); // it is held for hours, and given up only by who is gone
-    // Another window at the same list will do as well.
-    m_lock->tryLock(0);
+    // Another window at the same list will do as well. One that only looks what
+    // there is has it for a moment.
+    m_lock->tryLock(20);
     // Without the file there is only nothing to go on with later.
     QSaveFile file(path(m_current));
     const QByteArray bytes = QJsonDocument(written(run)).toJson(QJsonDocument::Compact);
@@ -118,11 +119,17 @@ void UnfinishedRuns::end(bool finished) {
     m_lock.reset();
 }
 
-bool UnfinishedRuns::newest(Run *run, QString *key) const {
+bool UnfinishedRuns::newest(Run *run, QString *key, const QStringList &except) const {
     for (const QFileInfo &file : QDir(m_folder).entryInfoList({"*.json"}, QDir::Files, QDir::Time)) {
+        if (except.contains(file.completeBaseName()))
+            continue;
         QLockFile lock(file.filePath() + ".lock");
         lock.setStaleLockTime(0);
-        if (!lock.tryLock(0) || !read(file.filePath(), run))
+        if (!lock.tryLock(0))
+            continue;
+        // Reading a long list takes a while, and someone may want to start it.
+        lock.unlock();
+        if (!read(file.filePath(), run))
             continue;
         *key = file.completeBaseName();
         return true;
@@ -131,3 +138,7 @@ bool UnfinishedRuns::newest(Run *run, QString *key) const {
 }
 
 bool UnfinishedRuns::remove(const QString &key) { return !key.isEmpty() && QFile::remove(path(key)); }
+
+bool UnfinishedRuns::remove(const QString &key, const QDateTime &asOf) {
+    return QFileInfo(path(key)).lastModified() <= asOf && remove(key);
+}

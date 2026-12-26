@@ -20,6 +20,27 @@
 #include "modelstore.h"
 #include "savedfiles.h"
 
+namespace {
+
+// How long the window waits before it says that it is loading. Most folders are
+// read by then, and nothing flickers.
+constexpr int kPatienceMs = 300;
+
+// It was done since the list was started, also if it isn't in its folder anymore.
+bool wasDone(const History &history, const Run &run, const ListedVideo &video) {
+    const History::Entry *entry = history.find(video);
+    return entry && entry->when >= run.started && entry->covers(run.options, video);
+}
+
+} // namespace
+
+// What reading the list's folder came to.
+struct Backend::Comparison {
+    QString folder;
+    std::unique_ptr<const SavedFiles> files; // none when there is nothing to look for
+    History history;
+};
+
 Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picker, const Job::Tools &tools,
                  const QString &settingsFile, QObject *parent)
     : QObject(parent),
@@ -48,7 +69,13 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
     connect(&m_list, &VideoList::finishedChanged, this, [this] { m_settings.setValue("finishedVideos", int(m_list.finished())); });
 
     connect(this, &Backend::optionsChanged, this, &Backend::modelsChanged);
-    connect(this, &Backend::optionsChanged, this, &Backend::compareList);
+    connect(this, &Backend::optionsChanged, this, [this] { compareList(); });
+    m_patience.setSingleShot(true);
+    m_patience.setInterval(kPatienceMs);
+    connect(&m_patience, &QTimer::timeout, this, [this] {
+        m_loadingShows = true;
+        emit jobChanged();
+    });
     m_search.setFolder(m_options.outputDirectory);
     connect(this, &Backend::optionsChanged, this, [this] { m_search.setFolder(m_options.outputDirectory); });
     connect(&m_joiner, &Joiner::failed, this, [this](const QString &reason) { emit problem(tr("Saving failed: %1").arg(reason)); });
@@ -87,7 +114,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
             emit listChanged();
     });
     connect(&m_reader, &CollectionReader::ended, this, [this] {
-        compareList();
+        compareList(true);
         emit jobChanged();
         m_keepRunning.reset();
     });
@@ -121,20 +148,34 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
         connect(m_picker, &FilePicker::folderChosen, this, [this](const QString &folder) {
             m_options.outputDirectory = folder;
             m_settings.setValue("outputDirectory", folder);
-            m_history.learnFrom(folder);
-            emit historyChanged();
+            learnFrom({folder});
             emit optionsChanged();
         });
         connect(m_picker, &FilePicker::failed, this, &Backend::problem);
     }
-    // The window is there first: this looks at every file of the list, and the
-    // first time at all there are.
-    QTimer::singleShot(0, this, [this] {
-        for (const QString &folder : {JobOptions::defaultOutputDirectory(), m_options.outputDirectory})
-            m_history.learnFrom(folder);
-        emit historyChanged();
-        findUnfinished();
-    });
+    learnFrom({JobOptions::defaultOutputDirectory(), m_options.outputDirectory});
+}
+
+// The window doesn't wait for this: the first time it looks at every file there is.
+void Backend::learnFrom(const QStringList &folders) {
+    // What it is at already is still to be learned if it is told to stop.
+    m_toLearn += folders;
+    m_toLearn.removeDuplicates();
+    auto history = std::make_shared<History>(m_history);
+    m_learning.start(
+        [history, folders = m_toLearn](const std::atomic<bool> &cancel) {
+            history->refresh();
+            for (const QString &folder : folders)
+                history->learnFrom(folder, &cancel);
+        },
+        [this, history] {
+            m_toLearn.clear();
+            m_history.takeOver(std::move(*history));
+            emit historyChanged();
+            findUnfinished();
+            if (m_compared == Compared::UnderWay)
+                readListFolder();
+        });
 }
 
 void Backend::setTranscript(bool on) {
@@ -233,7 +274,7 @@ void Backend::setFormat(TranscriptFormat format, bool on) {
 
 QString Backend::stage() const {
     if (listed()) {
-        if (m_reader.running())
+        if (m_reader.running() || (m_compared == Compared::UnderWay && m_loadingShows))
             return "Listing";
         if (listFailed())
             return m_reader.stopped() ? "Cancelled" : "Failed";
@@ -279,8 +320,10 @@ QString Backend::failure() const {
 }
 
 QVariantMap Backend::listProgress() const {
+    // While it is looked at again it isn't on its way.
+    const bool loads = m_compared == Compared::UnderWay && m_loadingShows && !startsNext();
     return {{"position", m_queue.position()},
-            {"count", listed() ? m_queue.count() : 0},
+            {"count", listed() && !loads ? m_queue.count() : 0},
             {"saved", m_queue.saved()},
             {"skipped", m_queue.skipped()},
             {"failed", m_queue.failed()},
@@ -388,6 +431,9 @@ void Backend::nameVoice(int index, const QString &name) {
     else if (m_names.names() != before) {
         const QStringList now = m_names.names();
         m_list.setSpeakers(m_voicesPlace, int(QSet<QString>(now.begin(), now.end()).size()));
+        // It may have been read just before.
+        if (m_compared == Compared::UnderWay)
+            readListFolder();
         emit named();
     }
     // Also when nothing changed: a field that was emptied shows its name again.
@@ -500,9 +546,17 @@ void Backend::start(const QString &link, bool playlist) {
     }
     clearVoices();
     if (isListed(link, playlist)) {
-        if (m_list.ticked() == 0)
+        if (m_compared == Compared::Yes) {
+            if (m_list.ticked() > 0)
+                startList(m_list.tickedPlaces(), m_options);
             return;
-        return startList(m_list.tickedPlaces());
+        }
+        // Some of what is ticked may be done.
+        if (m_compared == Compared::No)
+            compareList();
+        m_startsNext = true;
+        emit jobChanged();
+        return;
     }
     // Copied files, pasted.
     if (const QStringList lines = link.split('\n', Qt::SkipEmptyParts); lines.size() > 1 && std::all_of(lines.begin(), lines.end(), ::isLocal))
@@ -519,44 +573,62 @@ void Backend::start(const QString &link, bool playlist) {
     m_job.start(options);
 }
 
-void Backend::startList(const QList<int> &places) {
-    Run run{m_listUrl, m_listOnRequest, m_listFiles, m_reader.collection(), places, m_options, m_options.login.browser, QDateTime::currentDateTime()};
+void Backend::startList(const QList<int> &places, const JobOptions &options) {
+    // That may be this one, and it looks again when this has ended.
+    m_seeking.cancel();
+    m_unfinishedKey.clear();
+    m_unfinished.clear();
+    emit unfinishedChanged();
+    Run run{m_listUrl, m_listOnRequest, m_listFiles, m_reader.collection(), places, options, options.login.browser, QDateTime::currentDateTime()};
     run.options.login = {};
     m_runs.begin(run);
     m_keepRunning = std::make_unique<QEventLoopLocker>();
-    m_queue.start(m_options, m_reader.collection(), places);
-}
-
-// It was done since the list was started, also if it isn't in its folder anymore.
-bool Backend::wasDone(const Run &run, const ListedVideo &video) const {
-    const History::Entry *entry = m_history.find(video);
-    return entry && entry->when >= run.started && entry->covers(run.options, video);
+    m_queue.start(options, m_reader.collection(), places);
 }
 
 void Backend::findUnfinished() {
-    QVariantMap latest;
-    Run run;
-    while (m_runs.newest(&run, &m_unfinishedKey)) {
-        run.options.outputDirectory = SavedFiles::folderFor(run.options.outputDirectory, run.collection);
-        const SavedFiles files(run.options.outputDirectory);
-        const auto done = std::count_if(run.places.begin(), run.places.end(), [&](int place) {
-            const ListedVideo &video = run.collection.videos[place];
-            return !files.missing(run.options, video).wantsAnything() || wasDone(run, video);
+    // It gets here again once the history knows what was done.
+    if (!m_toLearn.isEmpty())
+        return;
+    struct Found {
+        QString key;
+        QVariantMap latest;
+        QStringList complete;
+    };
+    auto found = std::make_shared<Found>();
+    const QDateTime now = QDateTime::currentDateTime();
+    m_seeking.start(
+        [found, folder = m_runs.folder(), history = m_history, chosen = tr("Chosen files")](const std::atomic<bool> &cancel) {
+            const UnfinishedRuns runs(folder);
+            Run run;
+            QString key;
+            while (!cancel && runs.newest(&run, &key, found->complete)) {
+                const SavedFiles files(SavedFiles::folderFor(run.options.outputDirectory, run.collection), &cancel);
+                const auto done = std::count_if(run.places.begin(), run.places.end(), [&](int place) {
+                    const ListedVideo &video = run.collection.videos[place];
+                    return !files.missing(run.options, video).wantsAnything() || wasDone(history, run, video);
+                });
+                // Someone got the rest in another way.
+                if (done == run.places.size()) {
+                    found->complete << key;
+                    continue;
+                }
+                found->key = key;
+                found->latest = {{"title", run.files.isEmpty() ? run.collection.title : chosen},
+                                 {"done", int(done)},
+                                 {"count", int(run.places.size())},
+                                 {"files", !run.files.isEmpty() || ::isLocal(run.url)},
+                                 {"login", run.login}};
+                break;
+            }
+        },
+        [this, found, now] {
+            for (const QString &key : std::as_const(found->complete))
+                m_runs.remove(key, now);
+            m_unfinishedKey = found->key;
+            m_unfinished = found->latest;
+            emit unfinishedChanged();
         });
-        // Someone got the rest in another way.
-        if (done == run.places.size() && m_runs.remove(m_unfinishedKey))
-            continue;
-        latest = {{"title", run.files.isEmpty() ? run.collection.title : tr("Chosen files")},
-                  {"done", int(done)},
-                  {"count", int(run.places.size())},
-                  {"files", !run.files.isEmpty() || isLocal(run.url)},
-                  {"login", run.login}};
-        break;
-    }
-    if (latest.isEmpty())
-        m_unfinishedKey.clear();
-    m_unfinished = latest;
-    emit unfinishedChanged();
 }
 
 void Backend::resume() {
@@ -575,26 +647,28 @@ void Backend::resume() {
     m_listOnRequest = run.playlist;
     emit taken(run.files.isEmpty() ? isLocal(run.url) ? shortPath(run.url) : run.url : QString(), run.playlist);
     m_reader.restore(run.collection);
+    m_list.tick(run.places);
     emit optionsChanged();
-    // What is done counts as part of it, but not what it takes a login for, nor
-    // what someone took out of the folder meanwhile.
-    const SavedFiles files(m_listFolder);
-    QList<int> places;
-    for (const int place : std::as_const(run.places)) {
-        const ListedVideo &video = run.collection.videos[place];
-        if (video.canGet(bool(m_options.login)) && (!files.missing(m_options, video).wantsAnything() || !wasDone(run, video)))
-            places << place;
-    }
-    m_list.tick(places);
-    startList(places);
+    // It goes on in compared().
+    m_resuming = std::make_unique<Run>(run);
+    emit jobChanged();
 }
 
 void Backend::dismissUnfinished() {
     m_runs.remove(m_unfinishedKey);
+    m_unfinishedKey.clear();
     findUnfinished();
+    // There may be another to show in its place, but this one can't stay for long.
+    QTimer::singleShot(kPatienceMs, this, [this] {
+        if (m_unfinishedKey.isEmpty() && !m_unfinished.isEmpty()) {
+            m_unfinished.clear();
+            emit unfinishedChanged();
+        }
+    });
 }
 
 void Backend::forgetList() {
+    stopComparing();
     m_listUrl.clear();
     m_listFiles.clear();
     m_listFolder.clear();
@@ -614,6 +688,7 @@ void Backend::reload() {
 }
 
 void Backend::readList(const QString &url, const QStringList &files, bool anew) {
+    stopComparing();
     m_listUrl = url;
     m_listFiles = files;
     if (files.isEmpty())
@@ -624,19 +699,82 @@ void Backend::readList(const QString &url, const QStringList &files, bool anew) 
     emit jobChanged();
 }
 
-void Backend::compareList() {
-    if (!listed() || running())
+void Backend::compareList(bool loading) {
+    // What was started, or is about to be, goes by the choices of then.
+    if (!listed() || working() || startsNext())
         return;
-    m_list.compare(m_reader.collection(), m_options, &m_history);
-    m_listFolder = SavedFiles::folderFor(m_options.outputDirectory, m_reader.collection());
+    m_compared = Compared::UnderWay;
+    m_comparedWith = m_options;
+    m_loadingShows = m_loadingShows || loading;
+    if (!m_loadingShows && !m_patience.isActive())
+        m_patience.start();
+    readListFolder();
+}
+
+void Backend::readListFolder() {
+    // It gets here again once the history knows what was done.
+    if (!m_toLearn.isEmpty())
+        return m_comparing.cancel();
+    auto found = std::make_shared<Comparison>();
+    found->history = m_history;
+    m_comparing.start(
+        [found, options = m_comparedWith, collection = m_reader.collection()](const std::atomic<bool> &cancel) {
+            found->folder = SavedFiles::folderFor(options.outputDirectory, collection);
+            if (collection.videos.isEmpty() || !options.wantsAnything())
+                return;
+            found->files = std::make_unique<const SavedFiles>(found->folder, &cancel);
+            if (!cancel)
+                found->history.learn(*found->files);
+        },
+        [this, found] { compared(*found); });
+}
+
+void Backend::compared(Comparison &found) {
+    const bool startsNext = m_startsNext;
+    const std::unique_ptr<Run> resuming = std::move(m_resuming);
+    stopComparing();
+    m_compared = Compared::Yes;
+    m_history.takeOver(std::move(found.history));
+    m_listFolder = found.folder;
+    if (found.files)
+        m_list.compare(m_reader.collection(), m_comparedWith, *found.files, &m_history);
+    if (resuming) {
+        // What is done counts as part of it, but not what it takes a login for,
+        // nor what someone took out of the folder meanwhile.
+        QList<int> places;
+        for (const int place : std::as_const(resuming->places)) {
+            const ListedVideo &video = resuming->collection.videos[place];
+            if (video.canGet(bool(m_comparedWith.login))
+                && (!found.files->missing(m_comparedWith, video).wantsAnything() || !wasDone(m_history, *resuming, video)))
+                places << place;
+        }
+        m_list.tick(places);
+        startList(places, m_comparedWith);
+    } else if (startsNext && m_list.ticked() > 0) {
+        startList(m_list.tickedPlaces(), m_comparedWith);
+    }
     emit listChanged();
     emit historyChanged();
+    emit jobChanged();
+}
+
+// Whatever comes of what it is at is of no use anymore.
+void Backend::stopComparing() {
+    m_comparing.cancel();
+    m_patience.stop();
+    m_compared = Compared::No;
+    m_loadingShows = m_startsNext = false;
+    m_resuming.reset();
 }
 
 void Backend::cancel() {
     if (m_reader.running())
         m_reader.stop();
-    else if (m_queue.running())
+    else if (m_compared == Compared::UnderWay) {
+        // The list stays, and a start looks at the folder first.
+        stopComparing();
+        emit jobChanged();
+    } else if (m_queue.running())
         m_queue.cancel();
     else
         m_job.cancel();
