@@ -50,6 +50,8 @@ omatranscribe get URL --items 1-20 --discard-audio --json
   that it was done and the files were moved or deleted since; `--again` makes them
   anew, so ask before you use it. `list --json` says the same in advance: `done` has
   the formats a video was ever saved in.
+- `"incomplete": true` means that the list broke off while it was read, so videos are
+  missing from it. Run the command again before you say what a channel has or lacks.
 
 ## Finding what was said
 

@@ -931,6 +931,14 @@ ApplicationWindow {
                         visible: backend.stage === "Listing"
                         indeterminate: true
                     }
+                    Label {
+                        objectName: "listIncomplete"
+                        Layout.fillWidth: true
+                        visible: backend.listIncomplete
+                        text: qsTr("Loading broke off, so videos may be missing here. Reload to try again.")
+                        color: theme.warningText
+                        wrapMode: Text.Wrap
+                    }
                     RowLayout {
                         Layout.leftMargin: -8
                         spacing: 12

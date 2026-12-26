@@ -62,6 +62,8 @@ None of these need a display. `get` prints the path of each file it saved, or on
 
 A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. `--again` takes those done before as well.
 
+When the connection breaks off while a list is read, `list` and `get` go on with the videos that were found, but say so on stderr, end with 1, and with `--json` have `"ok": false` and `"incomplete": true`. The same command again gets the rest.
+
 ### For agents
 
 ```bash

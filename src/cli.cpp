@@ -77,10 +77,11 @@ The numbers are those that list shows; a channel starts with its newest video.
 Each playlist or channel gets a folder of its own inside --output-dir, with an
 index.md that links every transcript in it. Videos that are already there are
 skipped, so the same command goes on where it stopped. One that fails doesn't
-stop the others. After the first 20 it starts one every 15 seconds at most, or
-YouTube would block it. A link to a channel's /videos, /streams or /shorts
-means only those. A link to a video inside a playlist means that video, or with
---items or --all the playlist.
+stop the others. If the list itself breaks off while it is read, the videos that
+were found are shown or fetched, and the exit code is 1. After the first 20 it
+starts one every 15 seconds at most, or YouTube would block it. A link to a
+channel's /videos, /streams or /shorts means only those. A link to a video
+inside a playlist means that video, or with --items or --all the playlist.
 What was done before is remembered, wherever its files are now: a video whose
 transcript was moved, deleted or saved to another folder is left out too. --again
 takes those as well. With --json, list says for each video in which formats it
@@ -308,6 +309,18 @@ QString obstacleText(ListedVideo::Obstacle obstacle) {
     return {};
 }
 
+// What is wrong with a list, or nothing. Half of one is no success, though its
+// videos are good.
+QString listProblem(const CollectionReader &reader) {
+    if (reader.stopped())
+        return "Stopped";
+    return !reader.failure().isEmpty() ? reader.failure() : reader.gap().isEmpty() ? QString() : "The list is incomplete: " + reader.gap();
+}
+
+// Whether another try may find more: not of a page that has no videos, nor of a
+// folder without any.
+bool isIncomplete(const CollectionReader &reader) { return reader.stopped() || !reader.gap().isEmpty(); }
+
 const char *const kLoginHint = " It may work with a login: add --browser NAME. omatranscribe browsers shows the names.";
 
 // The login that --browser asks for, or what is wrong with that.
@@ -464,12 +477,14 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             queue.cancel();
     });
 
-    const auto finish = [&](const QString &failure) {
+    const auto finish = [&](const QString &problem) {
+        const QString failure = problem.isEmpty() ? listProblem(reader) : problem;
         line.show({});
         if (json) {
             const bool many = !collection.id.isEmpty();
             const QJsonObject result{{"ok", failure.isEmpty() && queue.failed() == 0},
                                      {"error", orNull(failure)},
+                                     {"incomplete", isIncomplete(reader)},
                                      {"title", orNull(collection.title)},
                                      {"channel", orNull(collection.channel)},
                                      {"url", linkOrNull(collection.url)},
@@ -536,7 +551,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         if (before > 0)
             line.note(QString("Left out %1 that were done before and are not in this folder. --again takes them too").arg(before));
         if (places.isEmpty() && results.isEmpty())
-            return finish(QString("The list has only %1 videos.").arg(collection.videos.size()));
+            return finish(!reader.gap().isEmpty() ? QString() : QString("The list has only %1 videos.").arg(collection.videos.size()));
         queue.start(options, collection, places);
     };
 
@@ -547,7 +562,11 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     QObject::connect(&reader, &CollectionReader::ended, &queue, [&] {
         collection = reader.collection();
         if (reader.stopped() || !reader.failure().isEmpty())
-            return finish(reader.stopped() ? "Stopped" : reader.failure());
+            return finish(listProblem(reader));
+        // The videos that were found are as good as ever, and the same command
+        // gets the others later. Said now too, because the end can be hours away.
+        if (!reader.gap().isEmpty())
+            line.note(listProblem(reader) + QString("\nGoing on with the %1 videos that were found").arg(collection.videos.size()));
         begin();
     });
     const auto show = [&] {
@@ -674,10 +693,11 @@ int list(const QStringList &arguments) {
     });
     QObject::connect(&reader, &CollectionReader::ended, &reader, [&] {
         const Collection &collection = reader.collection();
-        const QString failure = reader.stopped() ? "Stopped" : reader.failure();
+        const QString failure = listProblem(reader);
         if (json)
             print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", failure.isEmpty()},
                                                                       {"error", orNull(failure)},
+                                                                      {"incomplete", isIncomplete(reader)},
                                                                       {"id", orNull(collection.id)},
                                                                       {"title", orNull(collection.title)},
                                                                       {"channel", orNull(collection.channel)},

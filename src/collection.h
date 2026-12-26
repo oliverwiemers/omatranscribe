@@ -101,6 +101,9 @@ public:
     const Collection &collection() const { return m_collection; }
     // Empty when there are videos, and the login was of use.
     QString failure() const { return m_failure; }
+    // Why there may be more than what arrived, although nobody stopped it; empty
+    // when that is all that was asked for.
+    QString gap() const { return m_gap; }
     bool wantsLogin() const { return m_wantsLogin; }
     bool stopped() const { return m_stopped; }
 
@@ -113,7 +116,8 @@ private:
     void read(const QStringList &urls, const Login &login);
     void readAll();
     // What was read is all there is; false when something is missing from it.
-    bool keep(const QString &errors);
+    bool keep();
+    QString gapIn(bool ok, const QString &errors) const;
     void walk();
     void nextFile();
     void endFiles(const QString &failure = {});
@@ -133,6 +137,6 @@ private:
     const KnownLists *m_lists = nullptr;
     std::unique_ptr<Collection> m_before;
     QDateTime m_whole;
-    QString m_failure;
+    QString m_failure, m_gap;
     Command m_command;
 };

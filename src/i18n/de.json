@@ -90,6 +90,7 @@
   "less than a minute left": "noch unter einer Minute",
   "Link to a video, playlist or channel": "Link zu einem Video, einer Playlist oder einem Kanal",
   "Live": "Live",
+  "Loading broke off, so videos may be missing here. Reload to try again.": "Das Laden ist abgebrochen, deshalb fehlen hier vielleicht Videos. Lade neu, um es noch einmal zu versuchen.",
   "Loading the list": "Die Liste wird geladen",
   "Looking up the link": "Der Link wird nachgeschlagen",
   "Manage the models…": "Modelle verwalten…",
@@ -231,5 +232,6 @@
   "Your own file or folder": "Eigene Datei oder eigener Ordner",
   "YouTube login": "YouTube-Anmeldung",
   "YouTube no longer accepts the login from %1. Open YouTube there once, then try again.": "YouTube nimmt die Anmeldung aus %1 nicht mehr an. Öffne YouTube dort einmal und versuche es dann noch einmal.",
-  "yt-dlp gave no details about this video.": "yt-dlp hat zu diesem Video keine Angaben geliefert."
+  "yt-dlp gave no details about this video.": "yt-dlp hat zu diesem Video keine Angaben geliefert.",
+  "yt-dlp ended before it was done.": "yt-dlp ist ausgestiegen, bevor es fertig war."
 }

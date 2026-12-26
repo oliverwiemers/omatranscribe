@@ -16,6 +16,7 @@ Command::~Command() {
 void Command::start(const QString &program, const QStringList &arguments, Finished finished, Line onLine) {
     auto *process = new QProcess(this);
     m_process = process;
+    m_killed = false;
     // A session of its own: Ctrl+C in a terminal reaches the app alone, which
     // then stops everything in order.
     QProcess::UnixProcessParameters parameters;
@@ -43,6 +44,7 @@ void Command::start(const QString &program, const QStringList &arguments, Finish
         // Before the callback, which may well start the next one.
         m_process.clear();
         process->deleteLater();
+        m_killed = status == QProcess::CrashExit;
         finished(status == QProcess::NormalExit && code == 0, process->readAllStandardOutput(),
                  QString::fromUtf8(process->readAllStandardError()));
     });
