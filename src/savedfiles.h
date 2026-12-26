@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QMap>
 #include <QStringList>
+#include <memory>
 
 #include "collection.h"
 #include "job.h"
@@ -43,6 +44,10 @@ FrontMatter readFrontMatter(const QString &text);
 class SavedFiles {
 public:
     explicit SavedFiles(const QString &folder);
+    // What is in the folder now, which takes a while with thousands of files. So
+    // whoever has read it just before, for the same click, can hand that on; it
+    // is taken if it is of this folder.
+    static std::shared_ptr<const SavedFiles> in(const QString &folder, const std::shared_ptr<const SavedFiles> &justRead);
 
     // The newest of each format, Markdown first.
     QStringList transcripts(const ListedVideo &video) const;

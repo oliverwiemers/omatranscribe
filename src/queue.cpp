@@ -30,7 +30,8 @@ Queue::Queue(Job *job, Job *second, QObject *parent) : QObject(parent), m_job(jo
     }
 }
 
-void Queue::start(const JobOptions &options, const Collection &collection, const QList<int> &places) {
+void Queue::start(const JobOptions &options, const Collection &collection, const QList<int> &places,
+                  const std::shared_ptr<const SavedFiles> &justRead) {
     if (running() || m_job->running() || (m_second && m_second->running()))
         return;
     m_stopsAs = Idle;
@@ -42,7 +43,7 @@ void Queue::start(const JobOptions &options, const Collection &collection, const
     m_places = places;
     m_folder = SavedFiles::folderFor(m_options.outputDirectory, collection);
     m_options.outputDirectory = m_folder;
-    m_there = std::make_unique<SavedFiles>(m_folder);
+    m_there = SavedFiles::in(m_folder, justRead);
     m_indexPath.clear();
     m_failure.clear();
     m_position = m_lookedUp = m_saved = m_skipped = m_failed = m_failedInARow = 0;

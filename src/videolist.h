@@ -57,8 +57,9 @@ public:
     // Adds the videos the collection has beyond those already here.
     void grow(const Collection &collection);
     // Looks in the folder which are already there with these options, and in the
-    // history which were done before.
-    void compare(const Collection &collection, const JobOptions &options, History *history = nullptr);
+    // history which were done before. The folder isn't read again if it just was.
+    void compare(const Collection &collection, const JobOptions &options, History *history = nullptr,
+                 const std::shared_ptr<const SavedFiles> &justRead = {});
     QList<int> tickedPlaces() const;
     // Those and no others, as far as they can be.
     void tick(const QList<int> &places);
@@ -106,6 +107,7 @@ private:
     bool matches(const Entry &entry) const;
     // Whether the first place comes before the second.
     bool isBefore(int place, int other) const;
+    bool isShown(int place) const;
     // Builds the rows anew, if they are to change.
     void arrange();
     void refresh();

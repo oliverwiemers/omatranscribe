@@ -23,8 +23,10 @@ public:
     Job *job() const { return m_job; }
 
     // The videos at these places in the collection. They go into a folder of
-    // their own inside the options' one if the collection has an id.
-    void start(const JobOptions &options, const Collection &collection, const QList<int> &places);
+    // their own inside the options' one if the collection has an id. That is
+    // read to see what is there already, unless it just was.
+    void start(const JobOptions &options, const Collection &collection, const QList<int> &places,
+               const std::shared_ptr<const SavedFiles> &justRead = {});
     void cancel();
     // Forgets the last run.
     void reset();
@@ -87,7 +89,7 @@ private:
     JobOptions m_options;
     Collection m_collection;
     QList<int> m_places;
-    std::unique_ptr<SavedFiles> m_there;
+    std::shared_ptr<const SavedFiles> m_there;
     QString m_folder, m_indexPath, m_failure;
     State m_state = Idle;
     int m_position = 0, m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
