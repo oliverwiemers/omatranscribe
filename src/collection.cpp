@@ -351,18 +351,20 @@ void CollectionReader::start(const QString &url, const Login &login, int most) {
     read({url}, login);
 }
 
-void CollectionReader::startWhole(const QString &url, const Login &login, const KnownLists *lists, bool anew) {
+void CollectionReader::startWhole(const QString &url, const Login &login, const KnownLists *lists, bool anew, int most) {
     const QStringList tabs = channelTabs(url);
     if (tabs.isEmpty())
-        return start(url, login);
+        return start(url, login, most);
     if (running())
         return;
-    begin(0);
+    begin(most);
     m_tabs = tabs;
     m_login = login;
     m_lists = lists;
     m_before = std::make_unique<Collection>();
-    if (anew || !lists || !lists->read(url, m_before.get(), &m_whole))
+    // The very newest are in the same places in both, and there sooner like this.
+    const bool fewest = most > 0 && most <= kNewest;
+    if (anew || fewest || !lists || !lists->read(url, m_before.get(), &m_whole))
         m_before.reset();
     readAll();
 }
@@ -408,7 +410,8 @@ bool CollectionReader::keep() {
             return false;
         m_collection = now;
     }
-    if (m_lists)
+    // As many as were asked for may not be all.
+    if (m_lists && (m_before || !hasEnough()))
         m_lists->write(m_tabs.first(), m_collection, m_whole);
     return true;
 }
@@ -423,7 +426,7 @@ void CollectionReader::read(const QStringList &urls, const Login &login) {
         m_ytDlp, arguments + QStringList{"--"} + urls,
         [this, url, login](bool ok, const QByteArray &, const QString &errors) {
             // Stopped by whoever asked, or here because that was enough.
-            if (!m_stopped && (m_most == 0 || m_collection.videos.size() < m_most))
+            if (!m_stopped && !hasEnough())
                 m_gap = gapIn(ok, errors);
             const bool isGood = !m_stopped && loginProblem(login, errors).isEmpty();
             if (m_before && !isGood)
@@ -455,14 +458,14 @@ void CollectionReader::read(const QStringList &urls, const Login &login) {
             emit ended();
         },
         [this](const QByteArray &line) {
-            if (m_most > 0 && m_collection.videos.size() >= m_most)
+            if (hasEnough())
                 return;
             // The "Playlists" tab of a channel.
             if (line.contains("\"ie_key\": \"YoutubeTab\""))
                 m_onlyLists = true;
             else if (m_collection.add(line) && !m_before)
                 emit grew();
-            if (m_most > 0 && m_collection.videos.size() >= m_most)
+            if (hasEnough())
                 m_command.stop();
         });
 }

@@ -88,8 +88,10 @@ public:
     void start(const QString &url, const Login &login = {}, int most = 0);
     // Also the other tabs of a channel, when the link is to one of them. One
     // that is known is only asked for what is new, unless it is to be read anew;
-    // stopped at that, it is as it was.
-    void startWhole(const QString &url, const Login &login = {}, const KnownLists *lists = nullptr, bool anew = false);
+    // stopped at that, it is as it was. With most, one that isn't known is read
+    // only that far; one that is comes whole, so that each video has the same
+    // place whatever was asked for.
+    void startWhole(const QString &url, const Login &login = {}, const KnownLists *lists = nullptr, bool anew = false, int most = 0);
     // Files, and what is in the folders among them.
     void startFiles(const QStringList &paths, int most = 0);
     // Has one that was read before, as if it had just arrived.
@@ -118,6 +120,8 @@ private:
     // What was read is all there is; false when something is missing from it.
     bool keep();
     QString gapIn(bool ok, const QString &errors) const;
+    // A look at the newest goes by itself only as far as it should.
+    bool hasEnough() const { return m_most > 0 && !m_before && m_collection.videos.size() >= m_most; }
     void walk();
     void nextFile();
     void endFiles(const QString &failure = {});
