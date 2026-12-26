@@ -37,7 +37,7 @@ bool wasDone(const History &history, const Run &run, const ListedVideo &video) {
 // What reading the list's folder came to.
 struct Backend::Comparison {
     QString folder;
-    std::unique_ptr<const SavedFiles> files; // none when there is nothing to look for
+    std::shared_ptr<const SavedFiles> files; // none when there is nothing to look for
     History history;
 };
 
@@ -49,7 +49,7 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
                      : settingsFile,
                  QSettings::IniFormat),
       m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_second(transcriber, models, tools),
-      m_queue(&m_job, &m_second), m_reader(tools.ytDlp, tools.ffprobe),
+      m_queue(&m_job, &m_second), m_reader(tools.ytDlp),
       m_known(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/lists"), m_loginCheck(tools.ytDlp),
       m_history(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/history.jsonl"),
       m_runs(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/unfinished") {
@@ -287,7 +287,7 @@ QString Backend::stage() const {
                 return listOfFiles() ? "Preparing" : "LookingUp";
             break;
         case Queue::Pausing:
-            return "Pausing";
+            return m_queue.isOffline() ? "Offline" : "Pausing";
         case Queue::Done:
             return "Done";
         case Queue::Failed:
@@ -573,7 +573,7 @@ void Backend::start(const QString &link, bool playlist) {
     m_job.start(options);
 }
 
-void Backend::startList(const QList<int> &places, const JobOptions &options) {
+void Backend::startList(const QList<int> &places, const JobOptions &options, const std::shared_ptr<const SavedFiles> &justRead) {
     // That may be this one, and it looks again when this has ended.
     m_seeking.cancel();
     m_unfinishedKey.clear();
@@ -583,7 +583,7 @@ void Backend::startList(const QList<int> &places, const JobOptions &options) {
     run.options.login = {};
     m_runs.begin(run);
     m_keepRunning = std::make_unique<QEventLoopLocker>();
-    m_queue.start(options, m_reader.collection(), places);
+    m_queue.start(options, m_reader.collection(), places, justRead);
 }
 
 void Backend::findUnfinished() {
@@ -722,7 +722,7 @@ void Backend::readListFolder() {
             found->folder = SavedFiles::folderFor(options.outputDirectory, collection);
             if (collection.videos.isEmpty() || !options.wantsAnything())
                 return;
-            found->files = std::make_unique<const SavedFiles>(found->folder, &cancel);
+            found->files = std::make_shared<const SavedFiles>(found->folder, &cancel);
             if (!cancel)
                 found->history.learn(*found->files);
         },
@@ -749,9 +749,10 @@ void Backend::compared(Comparison &found) {
                 places << place;
         }
         m_list.tick(places);
-        startList(places, m_comparedWith);
+        // The folder was read for this, so the queue needn't do it again.
+        startList(places, m_comparedWith, found.files);
     } else if (startsNext && m_list.ticked() > 0) {
-        startList(m_list.tickedPlaces(), m_comparedWith);
+        startList(m_list.tickedPlaces(), m_comparedWith, found.files);
     }
     emit listChanged();
     emit historyChanged();

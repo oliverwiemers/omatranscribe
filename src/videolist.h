@@ -106,6 +106,7 @@ private:
     bool matches(const Entry &entry) const;
     // Whether the first place comes before the second.
     bool isBefore(int place, int other) const;
+    bool isShown(int place) const;
     // Builds the rows anew, if they are to change.
     void arrange();
     void refresh();

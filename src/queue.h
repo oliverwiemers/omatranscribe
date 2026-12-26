@@ -23,14 +23,18 @@ public:
     Job *job() const { return m_job; }
 
     // The videos at these places in the collection. They go into a folder of
-    // their own inside the options' one if the collection has an id.
-    void start(const JobOptions &options, const Collection &collection, const QList<int> &places);
+    // their own inside the options' one if the collection has an id. That is
+    // read to see what is there already, unless it just was.
+    void start(const JobOptions &options, const Collection &collection, const QList<int> &places,
+               const std::shared_ptr<const SavedFiles> &justRead = {});
     void cancel();
     // Forgets the last run.
     void reset();
 
     State state() const { return m_state; }
     bool running() const { return m_state == Working || m_state == Pausing; }
+    // It pauses because the network is gone, not to be polite.
+    bool isOffline() const { return m_state == Pausing && m_offline.isValid(); }
     const Collection &collection() const { return m_collection; }
     QString folder() const { return m_folder; }
     // The index of all transcripts in the folder; empty when there is none.
@@ -57,6 +61,12 @@ public:
     void setPace(const Pace &anyone, const Pace &account) {
         m_anyonesPace = anyone;
         m_accountsPace = account;
+    }
+    // Once a video was saved, a network that goes away is waited for: how long
+    // between two tries, and for how long in all.
+    void setPatience(int pauseMs, int mostMs) {
+        m_offlinePauseMs = pauseMs;
+        m_offlineMostMs = mostMs;
     }
 
 signals:
@@ -87,12 +97,14 @@ private:
     JobOptions m_options;
     Collection m_collection;
     QList<int> m_places;
-    std::unique_ptr<SavedFiles> m_there;
+    std::shared_ptr<const SavedFiles> m_there;
     QString m_folder, m_indexPath, m_failure;
     State m_state = Idle;
     int m_position = 0, m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
     Pace m_anyonesPace{20, 15000}, m_accountsPace{0, 10000};
+    int m_offlinePauseMs = 30000, m_offlineMostMs = 600000;
     QElapsedTimer m_sinceStart, m_sinceEnd;
+    QElapsedTimer m_offline; // since a video first failed for that, and none since got an answer
     // What each takes compared to the others; 0 for one that is there.
     QList<double> m_weights;
     double m_leftWeight = 0, m_doneWeight = 0, m_doneMs = 0;
