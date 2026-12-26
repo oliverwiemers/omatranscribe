@@ -67,6 +67,8 @@ class Backend : public QObject {
     // It is of the user's own files.
     Q_PROPERTY(bool listOfFiles READ listOfFiles NOTIFY listChanged)
     Q_PROPERTY(QString listTitle READ listTitle NOTIFY listChanged)
+    // Loading it broke off, so there may be more than it shows.
+    Q_PROPERTY(bool listIncomplete READ listIncomplete NOTIFY listChanged)
     // Where its videos go, inside the output directory.
     Q_PROPERTY(QString listFolder READ listFolder NOTIFY listChanged)
     // How the list is getting on, as { position, count, saved, skipped, failed, left, index };
@@ -147,6 +149,7 @@ public:
     VideoList *list() { return &m_list; }
     bool listed() const { return !m_listUrl.isEmpty() || !m_listFiles.isEmpty(); }
     bool listOfFiles() const { return !m_listFiles.isEmpty() || isLocal(m_listUrl); }
+    bool listIncomplete() const { return listed() && m_reader.failure().isEmpty() && !m_reader.gap().isEmpty(); }
     QString listTitle() const { return m_listFiles.isEmpty() ? m_reader.collection().title : tr("Chosen files"); }
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;

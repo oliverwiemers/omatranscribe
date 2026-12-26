@@ -1371,6 +1371,112 @@ private slots:
         QVERIFY(reader.failure().isEmpty());
     }
 
+    void readerTellsWhatIsMissing() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        CollectionReader reader(studio.tools.ytDlp);
+        const auto gap = [&](const QByteArray &errors, int most = 0) {
+            studio.touch("list-error", errors);
+            QSignalSpy ended(&reader, &CollectionReader::ended);
+            reader.start("https://www.youtube.com/playlist?list=PL1", {}, most);
+            if (!ended.wait(5000) || !reader.failure().isEmpty())
+                return QString("it didn't end, or failed");
+            return reader.gap();
+        };
+        const QByteArray lacksTab = "ERROR: [youtube:tab] @kanal: This channel does not have a streams tab\n";
+        const QByteArray again = "WARNING: [youtube:tab] Incomplete data received. Retrying (1/3)...\n"
+                                 "WARNING: [youtube:tab] Unable to download API page: timed out. Retrying (2/3)...\n";
+        QCOMPARE(gap({}), QString());
+        QCOMPARE(gap(lacksTab), QString());
+        QCOMPARE(gap(again), QString()); // the next try got it
+        // As yt-dlp says it of a page after the first. Other tabs can still do well.
+        QCOMPARE(gap("ERROR: UC1 page 21: Unable to download API page: timed out\n" + lacksTab), QString("UC1 page 21: Unable to download API page: timed out"));
+        // This one doesn't even make it fail.
+        QCOMPARE(gap("WARNING: [youtube:tab] Incomplete data received. Giving up after 3 retries\n"),
+                 QString("Incomplete data received. Giving up after 3 retries"));
+        QCOMPARE(gap("Traceback (most recent call last):\n  File \"x\", line 1\nKeyError: 'x'\n"), QString("KeyError: 'x'"));
+        QVERIFY(!gap(lacksTab + "Traceback (most recent call last):\nKeyError: 'x'\n").isEmpty());
+        // Whoever has as many as were asked for lacks nothing.
+        QCOMPARE(gap("ERROR: UC1 page 21: Unable to download API page: timed out\n", 3), QString());
+        QVERIFY(!gap("ERROR: UC1 page 21: Unable to download API page: timed out\n", 4).isEmpty());
+        studio.touch("kill-list");
+        for (const QByteArray &errors : {QByteArray(), lacksTab, again})
+            QCOMPARE(gap(errors), QString("yt-dlp ended before it was done."));
+        // Nor does who stops it.
+        studio.touch("hang-list");
+        reader.start("https://www.youtube.com/playlist?list=PL1");
+        QTRY_COMPARE(reader.collection().videos.size(), 3);
+        QSignalSpy ended(&reader, &CollectionReader::ended);
+        reader.stop();
+        QVERIFY(ended.wait(5000));
+        QVERIFY(reader.gap().isEmpty() && reader.failure().isEmpty());
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-list")));
+
+        // Without any videos it is what went wrong, not that there are none.
+        studio.touch("list.jsonl");
+        studio.touch("list-error");
+        reader.start("https://e.org");
+        QVERIFY(ended.wait(5000));
+        QCOMPARE(reader.failure(), QString("yt-dlp ended before it was done."));
+        CollectionReader without("/nowhere/yt-dlp");
+        QSignalSpy gaveUp(&without, &CollectionReader::ended);
+        without.start("https://e.org");
+        QTRY_COMPARE(gaveUp.count(), 1);
+        QVERIFY2(!without.failure().isEmpty() && !without.failure().contains("no videos"), qPrintable(without.failure()));
+    }
+
+    void incompleteListsAreNotKept() {
+        Studio studio;
+        const KnownLists lists(studio.dir.filePath("lists"));
+        const QString link = "https://www.youtube.com/@kanal";
+        const auto channel = [&](int first, int last) {
+            QByteArray lines;
+            for (int i = last; i >= first; --i)
+                lines += listed("v" + QString::number(i), "Video", onTab("videos"));
+            studio.touch("list.jsonl", lines);
+        };
+        CollectionReader reader(studio.tools.ytDlp);
+        const auto reads = [&](bool anew = false) {
+            QSignalSpy ended(&reader, &CollectionReader::ended);
+            reader.startWhole(link, {}, &lists, anew);
+            return ended.wait(5000) ? int(reader.collection().videos.size()) : -1;
+        };
+        const auto kept = [&] {
+            Collection found;
+            QDateTime whole;
+            return lists.read(link, &found, &whole) ? int(found.videos.size()) : 0;
+        };
+        const QByteArray crash = "Traceback (most recent call last):\nKeyError: 'x'\n";
+        // Half of a channel that isn't known yet.
+        channel(60, 100);
+        for (const bool killed : {true, false}) {
+            studio.touch(killed ? "kill-list" : "list-error", crash);
+            QCOMPARE(reads(), 41);
+            QVERIFY(!reader.gap().isEmpty() && reader.failure().isEmpty());
+            QCOMPARE(kept(), 0);
+            QVERIFY(QFile::remove(studio.dir.filePath(killed ? "bin/kill-list" : "bin/list-error")));
+        }
+        channel(1, 100);
+        QCOMPARE(reads(), 100);
+        QVERIFY(reader.gap().isEmpty());
+        QCOMPARE(kept(), 100);
+        // Ten of the newest thirty are not all there is of one that is.
+        channel(91, 100);
+        studio.touch("kill-list");
+        QCOMPARE(reads(), 10);
+        QVERIFY(!reader.gap().isEmpty());
+        QCOMPARE(kept(), 100);
+        QCOMPARE(reads(true), 10);
+        QCOMPARE(kept(), 100);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/kill-list")));
+        channel(1, 101);
+        QCOMPARE(reads(), 101);
+        QVERIFY(reader.gap().isEmpty());
+        // What was given up before is no longer said of the next.
+        reader.restore(reader.collection());
+        QVERIFY(reader.gap().isEmpty());
+    }
+
     void savedFilesTellWhatIsMissing() {
         QTemporaryDir dir;
         const ListedVideo a{"-a", "Neuer Titel", "https://e.org/a", 0, 0, ListedVideo::None}, b{"b", {}, "https://e.org/b", 0, 0, ListedVideo::None};
@@ -3368,6 +3474,62 @@ private slots:
         QCOMPARE(QDir(studio.dir.filePath("cache/omatranscribe")).entryList({"work-*"}, QDir::Dirs), QStringList());
     }
 
+    void commandLineTellsOfHalfAList() {
+        Studio studio;
+        studio.list({"a", "b", "c"});
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_STATE_HOME", studio.dir.filePath("state"));
+        process.setProcessEnvironment(environment);
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+        const auto run = [&](const QStringList &arguments) {
+            if (process.isOpen()) {
+                process.readAllStandardOutput();
+                process.readAllStandardError();
+            }
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        const auto object = [&] { return QJsonDocument::fromJson(process.readAllStandardOutput()).object(); };
+
+        // Half a list is told about, and what was found of it is still good.
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        const QString missing = "The list is incomplete: PL1 page 21: Unable to download API page: timed out";
+        QCOMPARE(run({"list", link}), 1);
+        QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
+        QVERIFY(process.readAllStandardError().contains("Failed: " + missing.toUtf8()));
+        QCOMPARE(run({"list", link, "--json"}), 1);
+        QJsonObject half = object();
+        QVERIFY(!half.value("ok").toBool(true) && half.value("incomplete").toBool());
+        QCOMPARE(half.value("error").toString(), missing);
+        QCOMPARE(half.value("videos").toArray().size(), 3);
+        QCOMPARE(run({"list", link, "--items", "1-3", "--json"}), 0);
+        QVERIFY(!object().value("incomplete").toBool(true));
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 1);
+        half = object();
+        QVERIFY(!half.value("ok").toBool(true) && half.value("incomplete").toBool());
+        QCOMPARE(half.value("error").toString(), missing);
+        QCOMPARE(half.value("videos").toArray().size(), 3);
+        QVERIFY(studio.has("a", ".opus") && studio.has("b", ".opus") && studio.has("c", ".opus"));
+        QVERIFY(process.readAllStandardError().contains("Going on with the 3 videos"));
+        // One that wasn't found may be in the other half.
+        QCOMPARE(run(QStringList{"get", link, "--items", "7"} + sound), 1);
+        QVERIFY(process.readAllStandardError().contains("Failed: " + missing.toUtf8()));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 0);
+        QVERIFY(!object().value("incomplete").toBool(true));
+        // Where there is nothing, another try finds nothing either.
+        QVERIFY(QDir().mkpath(studio.dir.filePath("empty")));
+        for (const QStringList &arguments : {QStringList{"list"}, QStringList{"get", "--all"}}) {
+            QCOMPARE(run(arguments + QStringList{studio.dir.filePath("empty"), "--json"}), 1);
+            const QJsonObject nothing = object();
+            QVERIFY(!nothing.value("error").toString().isEmpty() && !nothing.value("incomplete").toBool(true));
+        }
+    }
+
     void commandLineTakesFiles() {
         Studio studio;
         const QString own = studio.dir.filePath("own"), one = studio.record("1.wav");
@@ -4146,10 +4308,18 @@ private slots:
         backend.setTranscript(true);
         QCOMPARE(backend.list()->tickedPlaces(), QList<int>{1});
 
-        // Loading it again shows what is new.
+        // Loading it again shows what is new, and says so when it broke off.
         studio.list({"new", "a", "b", "c"});
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        QVERIFY(!find("listIncomplete")->isVisible());
         QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
         QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QTRY_VERIFY(find("listIncomplete")->isVisible());
+        QCOMPARE(backend.list()->total(), 4);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(!find("listIncomplete")->isVisible());
         QCOMPARE(backend.list()->tickedPlaces(), (QList<int>{0, 2, 3}));
         QVERIFY(find("reloadButton")->isVisible() && backend.voices().isEmpty());
         studio.list({"a", "b", "c"});

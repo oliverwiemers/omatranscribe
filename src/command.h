@@ -21,9 +21,12 @@ public:
 
     void start(const QString &program, const QStringList &arguments, Finished finished, Line onLine = {});
     bool running() const;
+    // Whether a signal ended the last one, rather than it itself.
+    bool wasKilled() const { return m_killed; }
     // Asks it to end; finished is called once it has.
     void stop();
 
 private:
     QPointer<QProcess> m_process;
+    bool m_killed = false;
 };

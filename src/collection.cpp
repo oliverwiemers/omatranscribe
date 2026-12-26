@@ -263,6 +263,7 @@ CollectionReader::CollectionReader(const QString &ytDlp, const QString &ffprobe,
 void CollectionReader::begin(int most) {
     m_collection = {};
     m_failure.clear();
+    m_gap.clear();
     m_most = most;
     m_tabs.clear();
     m_lists = nullptr;
@@ -376,10 +377,31 @@ void CollectionReader::readAll() {
     read(m_tabs, m_login);
 }
 
-bool CollectionReader::keep(const QString &errors) {
-    for (const QString &line : errors.split('\n'))
-        if ((line.startsWith("ERROR: ") && !line.contains("does not have a")) || line.contains("Incomplete data") || line.contains("Unable to download"))
-            return false;
+// The exit code alone doesn't tell: yt-dlp also fails for a tab that a channel
+// doesn't have, which hides nothing, and only warns when YouTube keeps sending
+// half a page, after which it leaves out the rest of the tab. What it tried
+// again with success is no gap.
+QString CollectionReader::gapIn(bool ok, const QString &errors) const {
+    bool lacksTab = false;
+    for (const QString &line : errors.split('\n')) {
+        if (line.startsWith("ERROR: ") && line.contains("does not have a"))
+            lacksTab = true;
+        else if (line.startsWith("ERROR: "))
+            return ytDlpError(line);
+        else if (line.contains("Incomplete data received. Giving up"))
+            return line.section("] ", -1);
+    }
+    if (m_command.wasKilled())
+        return tr("yt-dlp ended before it was done.");
+    if (ok || (lacksTab && !errors.contains("Traceback (most recent call last)")))
+        return {};
+    const QString last = ytDlpError(errors);
+    return lacksTab || last.isEmpty() ? tr("yt-dlp ended before it was done.") : last;
+}
+
+bool CollectionReader::keep() {
+    if (!m_gap.isEmpty())
+        return false;
     if (m_before) {
         Collection now;
         if (!bringUpToDate(*m_before, m_collection, kNewest, &now))
@@ -392,18 +414,22 @@ bool CollectionReader::keep(const QString &errors) {
 }
 
 void CollectionReader::read(const QStringList &urls, const Login &login) {
+    m_gap.clear();
     const QString url = urls.first();
     QStringList arguments = ytDlpBasics() + loginArguments(login, url) + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j"};
     if (m_before)
         arguments << "--playlist-items" << QString("1:%1").arg(kNewest);
     m_command.start(
         m_ytDlp, arguments + QStringList{"--"} + urls,
-        [this, url, login](bool, const QByteArray &, const QString &errors) {
+        [this, url, login](bool ok, const QByteArray &, const QString &errors) {
+            // Stopped by whoever asked, or here because that was enough.
+            if (!m_stopped && (m_most == 0 || m_collection.videos.size() < m_most))
+                m_gap = gapIn(ok, errors);
             const bool isGood = !m_stopped && loginProblem(login, errors).isEmpty();
             if (m_before && !isGood)
                 m_collection = *m_before;
             const bool some = !m_collection.videos.isEmpty();
-            if (some && isGood && !m_tabs.isEmpty() && !keep(errors) && m_before) {
+            if (some && isGood && !m_tabs.isEmpty() && !keep() && m_before) {
                 m_before.reset();
                 return readAll();
             }
@@ -414,13 +440,15 @@ void CollectionReader::read(const QStringList &urls, const Login &login) {
                 m_failure = m_collection.videos.isEmpty() ? tr("Stopped") : QString();
             else if (const QString problem = loginProblem(login, errors); !problem.isEmpty())
                 m_failure = problem;
-            // One tab of a channel can fail and the others not.
+            // What did arrive can be used, whatever is missing.
             else if (!m_collection.videos.isEmpty())
                 m_failure.clear();
             else if (m_onlyLists)
                 m_failure = tr("This page lists playlists. Paste the link of one of them.");
             else if (errors.contains("ERROR: "))
                 m_failure = ytDlpError(errors);
+            else if (!m_gap.isEmpty())
+                m_failure = m_gap;
             else
                 m_failure = tr("There are no videos on this page.");
             m_wantsLogin = !m_failure.isEmpty() && !m_stopped && !login && ::wantsLogin(url, errors);
