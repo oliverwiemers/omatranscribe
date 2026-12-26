@@ -447,7 +447,8 @@ History historyWith(const QString &outputDirectory) {
 }
 
 int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json) {
-    History history = historyWith(options.outputDirectory);
+    // Only one list leaves out what was done before. The others just add to it.
+    History history = links.size() == 1 && !again ? historyWith(options.outputDirectory) : History();
     EngineTranscriber transcriber;
     ModelStore models;
     Job first(&transcriber, &models, {}), second(&transcriber, &models, {});

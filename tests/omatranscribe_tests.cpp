@@ -3443,12 +3443,17 @@ private slots:
         QCOMPARE(run({"list", link}), 0);
         QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
         QVERIFY(!QFile::exists(history));
+        // Single links are fetched whatever was done before, and only add to it.
+        QCOMPARE(run({"get", "https://youtu.be/b", "https://youtu.be/c", "--no-transcript", "--audio"}), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QCOMPARE(lines(history), 2);
+        QVERIFY(!read(history).contains("looked_through"));
         // The first that does say it still finds what is in the folder, also in one further down.
         QCOMPARE(run({"list", link, "--json"}), 0);
         const QJsonArray videos = QJsonDocument::fromJson(process.readAllStandardOutput()).object().value("videos").toArray();
         QCOMPARE(videos.size(), 3);
         QCOMPARE(videos[0].toObject().value("done").toArray(), QJsonArray{"md"});
-        QCOMPARE(videos[1].toObject().value("done").toArray(), QJsonArray());
+        QCOMPARE(videos[1].toObject().value("done").toArray(), QJsonArray{"audio"});
         QVERIFY(read(history).contains("looked_through"));
     }
 
