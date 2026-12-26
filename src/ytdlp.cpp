@@ -15,12 +15,19 @@ const QStringList &ytDlpBasics() {
     return basics;
 }
 
+bool ytDlpMissesAPiece(const QString &output) {
+    static const QRegularExpression sign("^ERROR: fragment \\d+ not found", QRegularExpression::MultilineOption);
+    return sign.match(output).hasMatch();
+}
+
 QString ytDlpError(const QString &output) {
     // It ends some with advice for its own command line.
-    static const QRegularExpression prefix("^ERROR: (?:\\[[^\\]]+\\]\\s*)?(?:[\\w-]+: )?"), advice("\\s*Use --cookies.*$");
+    static const QRegularExpression prefix("^ERROR: \\s*(?:\\[[^\\]]+\\]\\s*)?(?:Got error: )?(?:[\\w-]+: )?"),
+        advice("\\s*Use --cookies.*$");
     QString reason;
     for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
-        if (line.startsWith("ERROR: "))
+        // That a piece is missing comes last, and why it is before that.
+        if (line.startsWith("ERROR: ") && (reason.isEmpty() || !ytDlpMissesAPiece(line)))
             reason = line.trimmed().remove(prefix).remove(advice);
     return reason.isEmpty() ? output.trimmed().section('\n', -1) : reason;
 }
