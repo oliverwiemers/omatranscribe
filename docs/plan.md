@@ -71,6 +71,7 @@ Native Omarchy-App in C++ und Qt Quick, wie Omacut oder Monologue. Dazu eine Kom
 - Was gespeichert ist, steht nirgends extra: Der Ordner selbst ist die Liste. Fehlt etwas, wird genau das nachgeholt. Dadurch setzt ein neuer Start fort, und bei einem Kanal kommen nur neue Videos dazu.
 - Ein Fehler bei einem Video hält die übrigen nicht auf. Das Video bleibt angehakt, für einen zweiten Versuch.
 - Die Warteschlange hält an, wenn YouTube sperrt, das Netz fehlt, die Platte voll ist oder fünf Videos hintereinander scheitern.
+- Fällt das Netz aus, nachdem schon ein Video fertig wurde, wartet sie bis zu 10 Minuten und versucht dasselbe Video alle 30 s noch einmal. War es nie da, sagt sie es nach rund 15 s.
 - Pausen: Die ersten 20 Videos laufen ohne, danach beginnt höchstens alle 15 s eines (240 pro Stunde, das Limit liegt bei etwa 300).
 - Während des Durchgangs zeigt das Fenster die Position in der Liste, den Anteil und die ungefähre Restzeit. Sie richtet sich nach Anzahl und Länge der übrigen Videos: Jedes zählt mit seiner Länge plus acht Minuten für Nachsehen und Herunterladen, die Geschwindigkeit ergibt sich aus den fertigen. Nachgerechnet an 49 echten Videos: Nach fünf hätte sie 27 Minuten gezeigt, gebraucht wurden 26.
 - Fertige Videos bleiben an ihrem Platz, rücken ans Ende oder werden ausgeblendet. Die Wahl wird gemerkt.

@@ -246,7 +246,7 @@ QString Backend::stage() const {
                 return listOfFiles() ? "Preparing" : "LookingUp";
             break;
         case Queue::Pausing:
-            return "Pausing";
+            return m_queue.isOffline() ? "Offline" : "Pausing";
         case Queue::Done:
             return "Done";
         case Queue::Failed:
