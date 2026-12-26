@@ -61,8 +61,10 @@ FrontMatter readFrontMatter(const QString &text) {
     return {};
 }
 
-SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
+SavedFiles::SavedFiles(const QString &folder, const std::atomic<bool> *cancel) : m_folder(folder) {
     for (const QString &name : QDir(folder).entryList(QDir::Files, QDir::Name)) {
+        if (cancel && *cancel)
+            return;
         SavedName saved;
         if (!readSavedName(name, &saved))
             continue;

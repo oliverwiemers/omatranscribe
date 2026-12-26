@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QMap>
 #include <QStringList>
+#include <atomic>
 #include <memory>
 
 #include "collection.h"
@@ -43,7 +44,9 @@ FrontMatter readFrontMatter(const QString &text);
 // before and is elsewhere or gone by now is up to History.
 class SavedFiles {
 public:
-    explicit SavedFiles(const QString &folder);
+    // Reads the top of every transcript in it, which takes seconds when there
+    // are thousands. Told to cancel, it stops, and then has only some of them.
+    explicit SavedFiles(const QString &folder, const std::atomic<bool> *cancel = nullptr);
     // What is in the folder now, which takes a while with thousands of files. So
     // whoever has read it just before, for the same click, can hand that on; it
     // is taken if it is of this folder.

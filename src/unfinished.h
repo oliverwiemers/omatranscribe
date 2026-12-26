@@ -25,15 +25,18 @@ struct Run {
 class UnfinishedRuns {
 public:
     explicit UnfinishedRuns(const QString &folder = {});
+    QString folder() const { return m_folder; }
 
     // Takes note of a run and holds on to it, so that another window doesn't
     // offer it as well.
     void begin(const Run &run);
     // It got to its end, or stopped before that.
     void end(bool finished);
-    // The newest that no window is at; false when there is none.
-    bool newest(Run *run, QString *key) const;
+    // The newest that no window is at, other than these; false when there is none.
+    bool newest(Run *run, QString *key, const QStringList &except = {}) const;
     bool remove(const QString &key);
+    // Not if it was started again since then.
+    bool remove(const QString &key, const QDateTime &asOf);
 
     static QString keyOf(const Run &run);
 
