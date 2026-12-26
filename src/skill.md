@@ -52,6 +52,9 @@ omatranscribe get URL --items 1-20 --discard-audio --json
   the formats a video was ever saved in.
 - `"incomplete": true` means that the list broke off while it was read, so videos are
   missing from it. Run the command again before you say what a channel has or lacks.
+- A channel is remembered, and asked only for what is new. An older video that was
+  deleted or renamed can go unnoticed for up to a week. `--reload` reads all of it,
+  which takes a minute or more on a big one, so use it only when that matters.
 
 ## Finding what was said
 

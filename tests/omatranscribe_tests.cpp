@@ -3530,6 +3530,126 @@ private slots:
         }
     }
 
+    void commandLineRemembersChannels() {
+        Studio studio;
+        const auto channel = [&](int first, int last) {
+            QByteArray lines;
+            for (int i = last; i >= first; --i)
+                lines += listed("v" + QString::number(i), "Video " + QString::number(i), onTab("videos"));
+            studio.touch("list.jsonl", lines + listed("s", "Kurz", onTab("shorts")));
+        };
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_STATE_HOME", studio.dir.filePath("state"));
+        process.setProcessEnvironment(environment);
+        const QString link = "https://www.youtube.com/@kanal", calls = studio.dir.filePath("bin/calls"), lists = studio.dir.filePath("cache/omatranscribe/lists");
+        QByteArray output, errors;
+        const auto run = [&](const QStringList &arguments) {
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            const bool ended = process.waitForFinished(15000);
+            output = process.readAllStandardOutput();
+            errors = process.readAllStandardError();
+            return ended ? process.exitCode() : -1;
+        };
+        const auto partly = [&] { return read(calls).trimmed().split('\n').last().contains("--playlist-items 1:30 "); };
+
+        channel(1, 100);
+        QCOMPARE(run({"list", link, "--json"}), 0);
+        QVERIFY(!partly());
+        const QByteArray whole = output;
+        QCOMPARE(QJsonDocument::fromJson(whole).object().value("videos").toArray().size(), 101);
+        // The same to the letter, whether it was remembered or not.
+        QCOMPARE(run({"list", link + "/", "--json"}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output, whole);
+        channel(1, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 103);
+        QVERIFY(output.startsWith("1\t00:01:00\thttps://www.youtube.com/watch?v=v102\tVideo 102\n") && output.contains("\n103\t"));
+        // What is gone from further down shows when all is read.
+        channel(11, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QCOMPARE(output.count('\n'), 103);
+        // Until then a number still means the same video to all commands.
+        channel(11, 80);
+        studio.touch("list.jsonl", listed("v102", "Video", onTab("videos")) + listed("v101", "Video", onTab("videos")) + read(studio.dir.filePath("bin/list.jsonl")));
+        QCOMPARE(run({"list", link}), 0);
+        const QByteArray numbered = output.split('\n').value(39);
+        QVERIFY2(numbered.startsWith("40\t"), numbered);
+        QCOMPARE(run({"list", link, "--items", "40"}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output, numbered + '\n');
+        channel(11, 102);
+        QCOMPARE(run({"list", link, "--reload", "--items", "1-2"}), 0);
+        QCOMPARE(output.count('\n'), 2);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+        channel(1, 102);
+        QCOMPARE(run({"list", link, "--reload"}), 0);
+        QCOMPARE(output.count('\n'), 103);
+        channel(11, 102);
+        QCOMPARE(run({"list", link, "--reload"}), 0);
+        QVERIFY(!partly());
+        QCOMPARE(output.count('\n'), 93);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // One tab is that tab alone, and the first few need no more than those.
+        for (const QStringList &other : {QStringList{"list", link + "/shorts"}, {"list", link + "/featured"}, {"list", link, "--items", "1-5"}, {"list", "https://www.youtube.com/playlist?list=PL1"}}) {
+            QCOMPARE(run(other), 0);
+            QVERIFY(!partly());
+            QVERIFY(read(calls).endsWith("-- " + other[1].toUtf8() + '\n'));
+        }
+        QCOMPARE(QDir(lists).entryList(QDir::Files).size(), 1);
+
+        // As far as --items goes is not all of a channel, unless there is no more.
+        QVERIFY(QDir(lists).removeRecursively());
+        QCOMPARE(run({"list", link, "--items", "1-40"}), 0);
+        QVERIFY(!partly() && !QFile::exists(lists));
+        QCOMPARE(output.count('\n'), 40);
+        QCOMPARE(run({"list", link, "--items", "1-500"}), 0);
+        QCOMPARE(output.count('\n'), 93);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // Nor is half of one remembered, or taken for what is left of it.
+        studio.touch("kill-list");
+        channel(95, 102);
+        QCOMPARE(run({"list", link}), 1);
+        QVERIFY(errors.contains("The list is incomplete"));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/kill-list")));
+        channel(11, 102);
+        QCOMPARE(run({"list", link}), 0);
+        QVERIFY(partly());
+        QCOMPARE(output.count('\n'), 93);
+
+        // Ctrl+C while it looks for what is new shows nothing.
+        studio.touch("hang-list");
+        const int before = studio.calls();
+        process.start(OMATRANSCRIBE_BINARY, {"list", link});
+        QTRY_COMPARE_WITH_TIMEOUT(studio.calls(), before + 1, 10000);
+        ::kill(pid_t(process.processId()), SIGINT);
+        QVERIFY(process.waitForFinished(5000));
+        QCOMPARE(process.exitCode(), 1);
+        QVERIFY(process.readAllStandardOutput().isEmpty() && process.readAllStandardError().contains("Stopped"));
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/hang-list")));
+
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+        QCOMPARE(run(QStringList{"get", link, "--items", "92-"} + sound), 0);
+        QVERIFY(read(calls).contains("--playlist-items 1:30 -- " + link.toUtf8() + "\n--ignore-config"));
+        QCOMPARE(output.count(".opus\n"), 2);
+        const int listed = int(read(calls).count("--playlist-items 1:30 "));
+        QCOMPARE(run(QStringList{"get", link, "--items", "92-", "--reload"} + sound), 0);
+        QCOMPARE(int(read(calls).count("--playlist-items 1:30 ")), listed);
+        QCOMPARE(run(QStringList{"get", "https://youtu.be/v50", "--reload"} + sound), 2);
+    }
+
     void commandLineTakesFiles() {
         Studio studio;
         const QString own = studio.dir.filePath("own"), one = studio.record("1.wav");
