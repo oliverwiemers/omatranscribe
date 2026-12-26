@@ -115,6 +115,9 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
     });
     connect(&m_reader, &CollectionReader::ended, this, [this] {
         compareList(true);
+        // Whether something is missing from it is known before its folder is read,
+        // and holds for whoever doesn't wait for that.
+        emit listChanged();
         emit jobChanged();
         m_keepRunning.reset();
     });

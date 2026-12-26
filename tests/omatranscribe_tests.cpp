@@ -4057,6 +4057,45 @@ private slots:
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
+    void halfAListSaysSoWhileItsFolderIsRead() {
+        Window w;
+        QVERIFY(w.window);
+        Studio &studio = w.studio;
+        Backend &backend = w.backend;
+        QVERIFY(transcribed(studio.folder(), "a"));
+        w.picker.answer = studio.out;
+        backend.chooseFolder();
+        // Once the history knows the folder, it is the list that reads it.
+        QTRY_VERIFY(!backend.doneBefore("https://www.youtube.com/watch?v=a").isEmpty());
+        const Brake brake(studio.folder() + "/Video a [a].md");
+        if (!brake.works())
+            QSKIP("no leases here");
+        studio.list({"a", "b"});
+        studio.touch("list-error", "ERROR: PL1 page 21: Unable to download API page: timed out\n");
+        auto *hint = w.find("listIncomplete");
+        w.find("urlField")->setProperty("text", "https://www.youtube.com/playlist?list=PL1");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(brake.holds(), 10000);
+        QTRY_VERIFY(backend.listIncomplete());
+        QTRY_VERIFY(hint->isVisible());
+        // Whoever doesn't wait for the folder has half a list all the same.
+        backend.cancel();
+        QCOMPARE(backend.stage(), QString("Listed"));
+        QVERIFY(hint->isVisible());
+        brake.release();
+
+        // It goes with the next try, and doesn't come back with another list.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
+        backend.reload();
+        QVERIFY(!hint->isVisible());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QVERIFY(!hint->isVisible());
+        backend.take({studio.record("one.wav"), studio.record("two.wav")});
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        QVERIFY(backend.listOfFiles() && !hint->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
     void whatWasReadForSomethingElseIsForgotten_data() {
         QTest::addColumn<QString>("what");
         for (const char *what : {"choice", "folder", "video", "list", "reload", "stop", "stopped start"})
