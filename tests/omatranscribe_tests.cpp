@@ -1320,14 +1320,66 @@ private slots:
     void ytDlpWaitsBetweenItsTries() {
         const QString always = ytDlpBasics().join(' ');
         QVERIFY(always.contains("--retry-sleep extractor:exp=") && always.contains("--socket-timeout "));
-        const auto arguments = [](bool inPieces) { return Job::downloadArguments({}, "x", "/w", "/i", inPieces).join(' '); };
-        QVERIFY(arguments(false).contains("--retry-sleep http:exp="));
-        // It would wait for each piece anew, and never get to say what is wrong.
-        QVERIFY(!arguments(true).contains("http:exp="));
-        QVERIFY(!readProbe("{\"id\": \"x\"}").inPieces);
-        QVERIFY(!readProbe("{\"id\": \"x\", \"protocol\": \"https+https\"}").inPieces);
-        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"m3u8_native\"}").inPieces);
-        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"https+http_dash_segments\"}").inPieces);
+        const QString loading = Job::downloadArguments({}, "x", "/w", "/i").join(' ');
+        QVERIFY(loading.contains("--retry-sleep http:exp="));
+        // Without it, it would wait for each piece anew, and then save the rest.
+        QVERIFY(loading.contains("--abort-on-unavailable-fragments"));
+    }
+
+    void ytDlpTellsWhyAPieceIsMissing() {
+        const QString last = "\nERROR: fragment 14 not found, unable to continue\n", got = "ERROR: \r[download] Got error: ";
+        const QString refused = got + "HTTPConnection(host='x', port=80): Failed to establish a new connection: "
+                                      "[Errno 111] Connection refused. Giving up after 10 retries" + last;
+        QVERIFY(ytDlpMissesAPiece(refused) && ytDlpIsOffline(refused) && ytDlpIsStuck(refused));
+        QVERIFY(ytDlpError(refused).startsWith("HTTPConnection(host='x', port=80): Failed"));
+        const QString missing = got + "HTTP Error 404: Not Found. Giving up after 10 retries" + last;
+        QVERIFY(ytDlpMissesAPiece(missing) && !ytDlpIsOffline(missing) && !ytDlpIsStuck(missing));
+        QCOMPARE(ytDlpError(missing), QString("HTTP Error 404: Not Found. Giving up after 10 retries"));
+        QVERIFY(ytDlpIsStuck(got + "HTTP Error 429: Too Many Requests. Giving up after 10 retries" + last));
+        // It says no more than that if there is nothing else.
+        QCOMPARE(ytDlpError(last), QString("fragment 14 not found, unable to continue"));
+        QVERIFY(!ytDlpMissesAPiece("ERROR: [youtube] x: Video unavailable"));
+    }
+
+    // With the real yt-dlp, and a site on this machine that lacks one of the pieces.
+    void videosWithoutAPieceAreNotSaved() {
+        Studio studio;
+        studio.tools.ytDlp = "yt-dlp";
+        QTemporaryDir site;
+        QCOMPARE(QProcess::execute("ffmpeg", {"-v", "error", "-i", studio.dir.filePath("bin/sound.wav"), "-c:a", "aac",
+                                              site.filePath("0.ts")}), 0);
+        write(site.filePath("talk.m3u8"), "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n");
+        QStringList asked;
+        QTcpServer server;
+        connect(&server, &QTcpServer::newConnection, this, [&] {
+            QTcpSocket *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                const QString path = QString(socket->readAll()).section(' ', 1, 1);
+                asked << path;
+                const bool there = QFile::exists(site.path() + path);
+                const QByteArray body = there ? read(site.path() + path) : QByteArray();
+                socket->write(QByteArray("HTTP/1.1 ") + (there ? "200 OK" : "404 Not Found") + "\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        JobOptions options = studio.options();
+        options.url = QString("http://127.0.0.1:%1/talk.m3u8").arg(server.serverPort());
+        options.transcript = false;
+        options.audio = true;
+        const auto job = studio.job();
+        QSignalSpy ended(job.get(), &Job::ended);
+        job->start(options);
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 60000);
+        QVERIFY(asked.contains("/0.ts") && asked.contains("/1.ts"));
+        QCOMPARE(job->stage(), Job::Failed);
+        QVERIFY2(job->failure().startsWith("A piece of this video is missing") && job->failure().contains("404"),
+                 qPrintable(job->failure()));
+        QVERIFY(QDir(studio.out).entryList(QDir::Files).isEmpty());
+        QVERIFY(!job->isOffline() && !job->isStuck());
     }
 
     void browsersWithALoginAreFound() {

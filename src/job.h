@@ -103,9 +103,9 @@ public:
     bool wantsLogin() const { return m_wantsLogin; }
     QStringList warnings() const { return m_warnings; }
 
-    // name is the file's, without an ending. inPieces is what the probe says.
+    // name is the file's, without an ending.
     static QStringList downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
-                                         const QString &infoFile, bool inPieces = false);
+                                         const QString &infoFile);
 
 signals:
     void changed();
@@ -154,8 +154,7 @@ private:
     Transcript m_transcript;
     QString m_mediaPath, m_failure;
     QStringList m_transcriptPaths, m_warnings;
-    bool m_ahead = false, m_isCollection = false, m_isStuck = false, m_isOffline = false, m_wantsLogin = false,
-         m_inPieces = false;
+    bool m_ahead = false, m_isCollection = false, m_isStuck = false, m_isOffline = false, m_wantsLogin = false;
 
     std::unique_ptr<QTemporaryDir> m_work;
     Command m_command;

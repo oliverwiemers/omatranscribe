@@ -201,7 +201,6 @@ void Job::lookUp() {
             break;
         }
         m_video = probe.video;
-        m_inPieces = probe.inPieces;
         QFile info(m_work->filePath("info.json"));
         if (!info.open(QIODevice::WriteOnly) || info.write(output) != output.size())
             return fail(info.errorString());
@@ -275,7 +274,7 @@ void Job::useOrDownload(const QString &name) {
 }
 
 QStringList Job::downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
-                                   const QString &infoFile, bool inPieces) {
+                                   const QString &infoFile) {
     QStringList arguments = ytDlpBasics() + loginArguments(options.login, options.url) + streamArguments(options);
     arguments << "--no-simulate" << "--quiet" << "--progress" << "--newline" << "--no-mtime" << "--embed-metadata"
               << "--progress-template"
@@ -295,9 +294,9 @@ QStringList Job::downloadArguments(const JobOptions &options, const QString &nam
     }
 
     // Ten tries, over more than a minute, and each goes on where the last one got
-    // to. Not with pieces: it would wait that long for every single one of them.
-    if (!inPieces)
-        arguments << "--retry-sleep" << "http:exp=1:10";
+    // to. What comes in pieces would be saved without those that still fail then,
+    // and nobody could tell it from a whole one.
+    arguments << "--retry-sleep" << "http:exp=1:10" << "--abort-on-unavailable-fragments";
 
     // The title is a name here, not a template.
     arguments << "-o" << QString(name).replace('%', "%%") + ".%(ext)s"
@@ -319,7 +318,7 @@ void Job::download(const QString &name) {
         QDir().mkpath(options.outputDirectory);
     }
     run(
-        m_tools.ytDlp, downloadArguments(options, name, m_work->path(), m_work->filePath("info.json"), m_inPieces),
+        m_tools.ytDlp, downloadArguments(options, name, m_work->path(), m_work->filePath("info.json")),
         [this](bool ok, const QByteArray &, const QString &errors) {
             if (!ok || m_mediaPath.isEmpty())
                 return lostLogin(errors) ? void() : failedToLoad(errors);
@@ -534,9 +533,12 @@ bool Job::lostLogin(const QString &errors) {
 
 void Job::failedToLoad(const QString &errors) {
     m_wantsLogin = !m_options.login && ::wantsLogin(m_options.url, errors);
-    // Some of the pieces may have become a file, which would pass for all of it.
-    m_isOffline = m_mediaPath.isEmpty() && ytDlpIsOffline(errors);
-    fail(ytDlpError(errors), ytDlpIsStuck(errors));
+    m_isOffline = ytDlpIsOffline(errors);
+    const QString reason = ytDlpError(errors);
+    const bool stuck = ytDlpIsStuck(errors);
+    if (ytDlpMissesAPiece(errors) && !m_isOffline && !stuck)
+        return fail(tr("A piece of this video is missing, so it wasn't saved. %1").arg(reason));
+    fail(reason, stuck);
 }
 
 void Job::end(Stage stage) {
