@@ -204,24 +204,19 @@ void VideoList::grow(const Collection &collection) {
     emit totalsChanged();
 }
 
-void VideoList::compare(const Collection &collection, const JobOptions &options, History *history) {
+void VideoList::compare(const Collection &collection, const JobOptions &options, const SavedFiles &files, const History *history) {
     // With nothing picked, nothing can be said about it.
     if (!options.wantsAnything())
         return;
-    JobOptions here = options;
-    here.outputDirectory = SavedFiles::folderFor(options.outputDirectory, collection);
-    const SavedFiles files(here.outputDirectory);
-    if (history)
-        history->learn(files);
     for (int place = 0; place < m_entries.size(); ++place) {
         Entry &entry = m_entries[place];
         const ListedVideo &video = collection.videos[place];
         entry.speakers = files.speakers(video);
         const History::Entry *before = history ? history->find(video) : nullptr;
         entry.kinds = before ? before->kinds : files.kinds(video);
-        const State state = !files.missing(here, video).wantsAnything() ? There
+        const State state = !files.missing(options, video).wantsAnything() ? There
             : !video.canGet(bool(options.login))                        ? Unavailable
-            : before && before->covers(here, video)                     ? Before
+            : before && before->covers(options, video)                  ? Before
                                                                         : Open;
         entry.file = state == Before ? before->present().values().value(0) : QString();
         if (state == entry.state || (entry.state == Failed && entry.canTick() && (state == Open || state == Before)))

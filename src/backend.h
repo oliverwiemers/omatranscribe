@@ -4,9 +4,11 @@
 #include <QObject>
 #include <QSettings>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <memory>
 
+#include "background.h"
 #include "collection.h"
 #include "history.h"
 #include "job.h"
@@ -135,7 +137,7 @@ public:
     // Not remembered: an account shouldn't be put to use unasked.
     void setLogin(const QString &key);
 
-    bool running() const { return m_job.running() || m_second.running() || m_queue.running() || m_reader.running(); }
+    bool running() const { return working() || (m_compared == Compared::UnderWay && (m_loadingShows || startsNext())); }
     QString stage() const;
     double progress() const { return m_queue.state() == Queue::Pausing ? -1 : job().progress(); }
     QString title() const;
@@ -230,20 +232,34 @@ signals:
     void problem(const QString &message);
 
 private:
+    // Whether the ticks go by what is in the list's folder.
+    enum class Compared { No, UnderWay, Yes };
+    struct Comparison;
+
+    // Something is being got, or a list read from its site.
+    bool working() const { return m_job.running() || m_second.running() || m_queue.running() || m_reader.running(); }
+    // Someone wants the list started, which has to wait for its folder.
+    bool startsNext() const { return m_startsNext || m_resuming; }
     // The one that is at it, or was last.
     const Job &job() const { return listed() ? *m_queue.job() : m_job; }
     // Reading the list is the last thing that happened, and it went wrong. There
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
     void readList(const QString &url, const QStringList &files = {}, bool anew = false);
-    void startList(const QList<int> &places);
+    void startList(const QList<int> &places, const JobOptions &options);
+    // Takes note of what is in these folders, unless it did before.
+    void learnFrom(const QStringList &folders);
     void findUnfinished();
-    bool wasDone(const Run &run, const ListedVideo &video) const;
     // Makes room for another link or list.
     void forgetList();
     void clearVoices();
     void nameNext();
-    void compareList();
+    // Finds out what of the list is done. Until that is known none of it can be
+    // started; loading tells to show it as such at once.
+    void compareList(bool loading = false);
+    void readListFolder();
+    void compared(Comparison &found);
+    void stopComparing();
     const History::Entry *historyOf(const QString &link) const;
     // Everything asked for has come to an end, one way or the other.
     void ended();
@@ -283,4 +299,18 @@ private:
     int m_namedCount = 0;
     // Keeps the app alive while a job runs on after its window closed.
     std::unique_ptr<QEventLoopLocker> m_keepRunning;
+
+    // Folders may hold thousands of transcripts, so they are read beside the
+    // window. The history comes first, because the others go by it.
+    QStringList m_toLearn;
+    Compared m_compared = Compared::No;
+    JobOptions m_comparedWith;
+    // It takes long enough to be worth telling.
+    bool m_loadingShows = false;
+    QTimer m_patience;
+    // What was asked for meanwhile: to start what is ticked, or to go on with this.
+    bool m_startsNext = false;
+    std::unique_ptr<Run> m_resuming;
+    // Last, so that they have ended before anything else here is gone.
+    Background m_learning, m_seeking, m_comparing;
 };

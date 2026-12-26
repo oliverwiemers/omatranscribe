@@ -56,9 +56,9 @@ public:
     void clear();
     // Adds the videos the collection has beyond those already here.
     void grow(const Collection &collection);
-    // Looks in the folder which are already there with these options, and in the
-    // history which were done before.
-    void compare(const Collection &collection, const JobOptions &options, History *history = nullptr);
+    // Looks which are already there with these options, going by what is in the
+    // collection's folder, and in the history which were done before.
+    void compare(const Collection &collection, const JobOptions &options, const SavedFiles &files, const History *history = nullptr);
     QList<int> tickedPlaces() const;
     // Those and no others, as far as they can be.
     void tick(const QList<int> &places);

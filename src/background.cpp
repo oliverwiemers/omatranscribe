@@ -1,6 +1,7 @@
 #include "background.h"
 
 #include <QThread>
+#include <utility>
 
 Background::~Background() {
     m_cancel = true;
@@ -34,7 +35,9 @@ void Background::run() {
         if (m_next)
             run();
         else if (counts)
-            m_done();
+            // Not from where it is kept: it may start something else, and what
+            // it holds isn't needed after that.
+            std::exchange(m_done, {})();
     });
     m_thread->start();
 }
