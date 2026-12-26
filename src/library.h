@@ -46,7 +46,7 @@ public:
 
 private:
     static qsizetype find(const QString &text, const QString &term, qsizetype from);
-    QStringList m_terms;
+    QStringList m_terms, m_folded;
 };
 
 struct Found {

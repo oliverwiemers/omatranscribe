@@ -7,7 +7,11 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QThread>
 #include <algorithm>
+#include <functional>
+#include <memory>
+#include <vector>
 
 #include "collection.h"
 #include "localfiles.h"
@@ -31,6 +35,43 @@ qint64 milliseconds(const QString &time) {
 QString idIn(const QString &path) {
     SavedName saved;
     return readSavedName(QFileInfo(path).fileName(), &saved) ? saved.id : QString();
+}
+
+// Each character without its case, and still in its place. What Qt finds
+// without regard to case is always found in this, and rarely anything else: an
+// emoji stands for any other.
+QString folded(QString text) {
+    // Asking for each character of all transcripts would take longer than the search.
+    static const std::vector<char16_t> without = [] {
+        std::vector<char16_t> all(0x10000);
+        for (char32_t c = 0; c < all.size(); ++c)
+            all[c] = QChar::isSurrogate(c) ? QChar::ReplacementCharacter : QChar::toCaseFolded(c);
+        all[u'’'] = u'\'';
+        return all;
+    }();
+    for (QChar &c : text)
+        c = without[c.unicode()];
+    return text;
+}
+
+// Does the work for each number below count, a few at a time and in no order.
+// It is back when all of it is done, or soon after it is cancelled.
+void inParallel(qsizetype count, const std::atomic<bool> &cancel, const std::function<void(qsizetype)> &work) {
+    // Enough for thousands of files, and there may be a transcription beside this.
+    constexpr int most = 8;
+    std::atomic<qsizetype> next{0};
+    const auto run = [&] {
+        for (qsizetype i; !cancel && (i = next++) < count;)
+            work(i);
+    };
+    std::vector<std::unique_ptr<QThread>> others;
+    for (qsizetype i = 1; i < std::min<qsizetype>({most, QThread::idealThreadCount(), count}); ++i) {
+        others.emplace_back(QThread::create(run));
+        others.back()->start();
+    }
+    run();
+    for (const auto &each : others)
+        each->wait();
 }
 
 } // namespace
@@ -97,8 +138,10 @@ SearchTerms::SearchTerms(const QString &text) {
     static const QRegularExpression term("[\"“”„]([^\"“”„]+)[\"“”„]?|([^\\s\"“”„]+)");
     for (auto it = term.globalMatch(text); it.hasNext();) {
         const QRegularExpressionMatch match = it.next();
-        if (const QString found = (match.captured(1) + match.captured(2)).simplified().replace(u'’', u'\''); !found.isEmpty())
+        if (const QString found = (match.captured(1) + match.captured(2)).simplified().replace(u'’', u'\''); !found.isEmpty()) {
             m_terms << found;
+            m_folded << folded(found);
+        }
     }
 }
 
@@ -125,8 +168,12 @@ qsizetype SearchTerms::find(const QString &text, const QString &term, qsizetype 
 }
 
 bool SearchTerms::isIn(const QString &text) const {
+    // Most texts don't have them, and it takes Qt several times as long to tell.
+    const QString rough = folded(text);
+    if (isEmpty() || !std::all_of(m_folded.begin(), m_folded.end(), [&](const QString &term) { return rough.contains(term); }))
+        return false;
     const QString plain = QString(text).replace(u'’', u'\'');
-    return !isEmpty() && std::all_of(m_terms.begin(), m_terms.end(), [&](const QString &term) { return find(plain, term, 0) >= 0; });
+    return std::all_of(m_terms.begin(), m_terms.end(), [&](const QString &term) { return find(plain, term, 0) >= 0; });
 }
 
 QList<QPair<qsizetype, qsizetype>> SearchTerms::places(const QString &text) const {
@@ -165,25 +212,33 @@ QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, 
         if (each.fileName().endsWith(']'))
             folders << each.filePath();
 
+    QList<QStringList> listed(folders.size());
+    inParallel(folders.size(), cancel, [&, to = listed.data()](qsizetype i) { to[i] = transcriptsIn(folders.at(i)); });
+    QStringList paths;
+    for (const QStringList &each : std::as_const(listed))
+        paths << each;
+
+    std::vector<Found> all(paths.size());
+    inParallel(paths.size(), cancel, [&](qsizetype i) {
+        SavedTranscript transcript;
+        if (terms.isEmpty() || !readTranscript(paths.at(i), &transcript).isEmpty() || !terms.isIn(transcript.body))
+            return;
+        for (const Passage &passage : passagesIn(transcript))
+            if (terms.isIn(passage.text))
+                all[i].passages << passage;
+        transcript.body.clear();
+        all[i].transcript = transcript;
+    });
+    if (cancel)
+        return {};
+
     QList<Found> found;
     QSet<QString> known; // a video can be in several lists
-    for (const QString &each : std::as_const(folders)) {
-        for (const QString &path : transcriptsIn(each)) {
-            if (cancel)
-                return {};
-            SavedTranscript transcript;
-            if (terms.isEmpty() || !readTranscript(path, &transcript).isEmpty() || !terms.isIn(transcript.body))
-                continue;
-            QList<Passage> passages;
-            for (const Passage &passage : passagesIn(transcript))
-                if (terms.isIn(passage.text))
-                    passages << passage;
-            if (passages.isEmpty() || known.contains(idIn(path)))
-                continue;
-            known << idIn(path);
-            transcript.body.clear();
-            found << Found{transcript, passages};
-        }
+    for (Found &each : all) {
+        if (each.passages.isEmpty() || known.contains(idIn(each.transcript.path)))
+            continue;
+        known << idIn(each.transcript.path);
+        found << std::move(each);
     }
     std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) {
         return std::pair(a.passages.size(), a.transcript.published) > std::pair(b.passages.size(), b.transcript.published);
