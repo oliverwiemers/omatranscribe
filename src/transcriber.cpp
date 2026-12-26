@@ -2,11 +2,13 @@
 
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <transcribe.h>
 #include <transcribe/diarize.h>
 
 #include "audio.h"
+#include "sound.h"
 
 namespace {
 
@@ -41,17 +43,16 @@ Model loadModel(const QString &path, QString *error) {
 
 bool wasCancelled(void *flag) { return static_cast<const std::atomic<bool> *>(flag)->load(); }
 
-void copySamples(const std::vector<qint16> &pcm, qsizetype from, qsizetype to, std::vector<float> *samples) {
-    samples->assign(pcm.begin() + from, pcm.begin() + to);
+void copySamples(const std::vector<qint16> &pcm, qsizetype count, std::vector<float> *samples) {
+    samples->assign(pcm.begin(), pcm.begin() + count);
     for (float &sample : *samples)
         sample /= 32768.0f;
 }
 
 } // namespace
 
-Transcriber::Result EngineTranscriber::run(const QString &modelPath, const std::vector<qint16> &pcm,
-                                           const QString &language, const std::atomic<bool> &cancel,
-                                           const Progress &progress) {
+Transcriber::Result EngineTranscriber::run(const QString &modelPath, Sound &sound, const QString &language,
+                                           const std::atomic<bool> &cancel, const Progress &progress) {
     Result result;
     const Model model = loadModel(modelPath, &result.error);
     if (!model)
@@ -81,21 +82,30 @@ Transcriber::Result EngineTranscriber::run(const QString &modelPath, const std::
     const std::unique_ptr<transcribe_session, decltype(&transcribe_session_free)> session(opened, transcribe_session_free);
     transcribe_set_abort_callback(session.get(), wasCancelled, const_cast<std::atomic<bool> *>(&cancel));
 
-    const QList<qsizetype> cuts = quietCuts(pcm, kPieceSeconds);
+    constexpr size_t enough = size_t(longestPiece(kPieceSeconds)) + 1;
+    std::vector<qint16> ahead;
+    ahead.reserve(enough);
     std::vector<float> samples;
     QList<Word> words;
-    for (qsizetype piece = 0; piece + 1 < cuts.size(); ++piece) {
+    qsizetype done = 0;
+    do {
+        // One sample more than the longest piece tells that this isn't the last.
+        sound.read(&ahead, enough - ahead.size());
         if (cancel) {
             result.cancelled = true;
             return result;
         }
-        copySamples(pcm, cuts[piece], cuts[piece + 1], &samples);
+        if (!sound.error().isEmpty())
+            return result;
+        const qsizetype piece = nextPiece(ahead, kPieceSeconds);
+        copySamples(ahead, piece, &samples);
+        ahead.erase(ahead.begin(), ahead.begin() + piece);
 
         transcribe_run_params params;
         transcribe_run_params_init(&params);
         params.language = hint.isEmpty() ? nullptr : hint.constData();
         const auto status = transcribe_run(session.get(), samples.data(), int(samples.size()), &params);
-        const qint64 offset = qint64(cuts[piece]) * 1000 / kSampleRate;
+        const qint64 offset = qint64(done) * 1000 / kSampleRate;
         if (status == TRANSCRIBE_ERR_ABORTED) {
             result.cancelled = true;
             return result;
@@ -132,16 +142,17 @@ Transcriber::Result EngineTranscriber::run(const QString &modelPath, const std::
             if (hint.isEmpty() && !(result.transcript.segments.isEmpty() && words.isEmpty()))
                 hint = transcribe_detected_language(session.get());
         }
-        progress(double(cuts[piece + 1]) / double(cuts.last()));
-    }
+        done += piece;
+        progress(done);
+    } while (!ahead.empty());
     if (!words.isEmpty())
         result.transcript.segments = sentences(words);
     result.transcript.language = QString::fromUtf8(hint);
     return result;
 }
 
-Transcriber::Voices EngineTranscriber::findSpeakers(const QString &modelPath, const std::vector<qint16> &pcm,
-                                                    const std::atomic<bool> &cancel, const Progress &progress) {
+Transcriber::Voices EngineTranscriber::findSpeakers(const QString &modelPath, Sound &sound, const std::atomic<bool> &cancel,
+                                                    const Progress &progress) {
     Voices result;
     const Model model = loadModel(modelPath, &result.error);
     if (!model)
@@ -156,14 +167,18 @@ Transcriber::Voices EngineTranscriber::findSpeakers(const QString &modelPath, co
     }
 
     // As a stream it finds the same voices as in one go, and can say how far it is.
-    constexpr qsizetype piece = 30 * kSampleRate;
-    const qsizetype size = qsizetype(pcm.size());
+    std::vector<qint16> piece;
     std::vector<float> samples;
-    for (qsizetype from = 0; status == TRANSCRIBE_OK && !cancel && from < size; from += piece) {
-        const qsizetype to = std::min(size, from + piece);
-        copySamples(pcm, from, to, &samples);
+    qsizetype done = 0;
+    while (status == TRANSCRIBE_OK && !cancel) {
+        piece.clear();
+        sound.read(&piece, 30 * kSampleRate);
+        if (piece.empty() || !sound.error().isEmpty())
+            break;
+        copySamples(piece, qsizetype(piece.size()), &samples);
         status = transcribe_diarize_stream_feed(session.get(), samples.data(), int(samples.size()));
-        progress(double(to) / double(size));
+        done += qsizetype(piece.size());
+        progress(done);
     }
     if (status == TRANSCRIBE_OK && !cancel)
         status = transcribe_diarize_stream_flush(session.get());
