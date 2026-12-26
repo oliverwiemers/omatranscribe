@@ -1552,6 +1552,58 @@ private slots:
                                 "- [Alt 1](<T [old1].md>) (2026-12-01, 00:01:00)\n"), qPrintable(index));
     }
 
+    void whatTheListLacksKeepsItsPlace() {
+        QTemporaryDir dir;
+        // Someone may have renamed them, even to what a link begins and ends
+        // with. The fourth begins with all of the third.
+        const QStringList files{"Größe [1].md", "東京 [HD] [2].md", "a (<b>) [3].md", "a (<b>) [3].md>) c [4].md",
+                                "T [5].md",     "T [6].txt",         "T [7] (2).md",   QString(200, 'x') + " [8].md"};
+        for (const QString &file : files)
+            QVERIFY(write(dir.filePath(file), "Text\n"));
+        const auto link = [&](int number) { return "- [x \\[1\\]](<" + files[number - 1] + ">) (2026-12-01)\n"; };
+        const auto links = [&](const QList<int> &numbers) {
+            QString all;
+            for (const int number : numbers)
+                all += link(number);
+            return all;
+        };
+        const auto order = [](const QString &text) {
+            static const QRegularExpression id("\\[(\\d)\\](?: \\(2\\))?\\.\\w+>\\)(?: \\(|\\n)");
+            QList<int> numbers;
+            for (auto it = id.globalMatch(text); it.hasNext();)
+                numbers << it.next().captured(1).toInt();
+            return numbers;
+        };
+        const SavedFiles saved(dir.path());
+        const auto after = [&](const QString &previous) { return order(saved.index(course({}), previous)); };
+        const QList<int> mixed{7, 3, 4, 2, 8, 1, 6, 5}, byName{1, 5, 6, 7, 3, 4, 8, 2};
+        QCOMPARE(after(links(mixed)), mixed);
+        QCOMPARE(after({}), byName);
+        // The first place counts, and a link that was cut off is none.
+        QCOMPARE(after(links(mixed) + links(byName)), mixed);
+        QCOMPARE(after(links({8, 6}) + link(2).left(20) + '\n' + link(1)), (QList<int>{8, 6, 1, 5, 7, 3, 4, 2}));
+        QCOMPARE(after(QString("(<").repeated(500) + links(mixed) + QString(">)").repeated(500)), mixed);
+        // What the list has comes first, wherever it was.
+        QCOMPARE(order(saved.index(course({"5", "2"}), links(mixed))), (QList<int>{5, 2, 7, 3, 4, 8, 1, 6}));
+
+        // One file for all goes by the same list.
+        const auto joined = [&](const QString &index) {
+            for (int i = 0; i < files.size(); ++i)
+                write(dir.filePath(files[i]), QByteArray::number(i + 1) + "\n");
+            write(dir.filePath("index.md"), index.toUtf8());
+            QStringList paths;
+            QList<int> numbers;
+            if (Compilation(dir.path()).write(0, &paths).isEmpty())
+                for (const QByteArray &line : read(paths.value(0)).split('\n'))
+                    if (line.size() == 1 && line != "-")
+                        numbers << line.toInt();
+            return numbers;
+        };
+        QCOMPARE(joined(links(mixed)), mixed);
+        QCOMPARE(joined(links(mixed) + links(byName)), mixed);
+        QCOMPARE(joined(links({8, 6}) + "[[2] [1 ]\n" + link(3)).mid(0, 4), (QList<int>{8, 6, 2, 3}));
+    }
+
     void namesAndTopsAreRead() {
         SavedName saved;
         QVERIFY(readSavedName("Alter [HD] Titel [-a].md", &saved));
