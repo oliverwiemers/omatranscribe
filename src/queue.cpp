@@ -45,6 +45,7 @@ void Queue::start(const JobOptions &options, const Collection &collection, const
     m_there = std::make_unique<SavedFiles>(m_folder);
     m_indexPath.clear();
     m_failure.clear();
+    m_offline.invalidate();
     m_position = m_lookedUp = m_saved = m_skipped = m_failed = m_failedInARow = 0;
     m_weights.clear();
     m_leftWeight = m_doneWeight = m_doneMs = 0;
@@ -188,6 +189,21 @@ void Queue::next() {
 
 void Queue::jobEnded() {
     const bool ok = m_job->stage() == Job::Done;
+    // The network was there a moment ago, so it is worth waiting for. Where it
+    // never was, the user hears of it soon.
+    if (!ok && m_job->isOffline() && m_saved > 0 && (!m_offline.isValid() || m_offline.elapsed() < m_offlineMostMs)) {
+        if (!m_offline.isValid())
+            m_offline.start();
+        // This time says nothing about how long the others take.
+        m_sinceEnd.start();
+        m_state = Pausing;
+        emit changed();
+        m_timer.start(m_offlinePauseMs);
+        return;
+    }
+    // The next one isn't waited for all over again, unless somebody answered.
+    if (ok || !m_job->isOffline())
+        m_offline.invalidate();
     ++(ok ? m_saved : m_failed);
     const ListedVideo &video = m_collection.videos[place()];
     const bool file = isLocal(video.url);

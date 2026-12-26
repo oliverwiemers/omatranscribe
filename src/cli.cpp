@@ -557,7 +557,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
         const QString title = job.video().title.isEmpty() ? collection.videos.value(queue.place()).title : job.video().title;
         const QString at = QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count());
         if (queue.state() == Queue::Pausing)
-            line.show(at + "Waiting a moment, so the site doesn't block");
+            line.show(at + (queue.isOffline() ? "No connection, trying again soon" : "Waiting a moment, so the site doesn't block"));
         else if (job.running())
             line.show(at + (title.isEmpty() ? "" : title + ": ") + stageText(job), job.progress());
     };

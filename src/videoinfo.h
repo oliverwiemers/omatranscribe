@@ -26,6 +26,7 @@ struct Probe {
     enum Problem { None, Unreadable, Collection, Live, Silent };
     Problem problem = Unreadable;
     VideoInfo video;
+    bool inPieces = false; // comes as many small files, not as one or two
 };
 
 Probe readProbe(const QByteArray &json);
