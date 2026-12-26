@@ -218,13 +218,24 @@ Compilation::Compilation(const QString &folder, bool timestamps) : m_folder(fold
     m_title = values.value("title", QFileInfo(QDir(folder).absolutePath()).fileName().remove(mark));
     m_url = values.value("url", values.value("folder"));
 
-    // In the order of the list, and then those it doesn't have.
+    // In the order of the list, and then those it doesn't have. There may be
+    // thousands, so the list is read once and not for each of them. No id has a
+    // bracket in it.
+    const QStringView list(index);
+    QHash<QStringView, qsizetype> places; // the first of each that is in brackets
+    for (qsizetype at = 0, open = -1; at < list.size(); ++at) {
+        if (list[at] == '[') {
+            open = at;
+        } else if (list[at] == ']' && open >= 0) {
+            if (const QStringView id = list.mid(open + 1, at - open - 1); !places.contains(id))
+                places.insert(id, open);
+            open = -1;
+        }
+    }
     QStringList paths = transcriptsIn(folder);
     QHash<QString, qsizetype> order;
-    for (const QString &path : std::as_const(paths)) {
-        const qsizetype at = index.indexOf('[' + idIn(path) + ']');
-        order[path] = at < 0 ? index.size() : at;
-    }
+    for (const QString &path : std::as_const(paths))
+        order[path] = places.value(idIn(path), index.size());
     std::stable_sort(paths.begin(), paths.end(), [&](const QString &a, const QString &b) { return order[a] < order[b]; });
     for (const QString &path : std::as_const(paths)) {
         SavedTranscript transcript;
