@@ -470,6 +470,40 @@ ApplicationWindow {
                 }
             }
 
+            // What was made of this one before.
+            RowLayout {
+                id: before
+                objectName: "before"
+                Layout.fillWidth: true
+                spacing: 8
+                readonly property var details: {
+                    backend.historyRevision
+                    return backend.doneBefore(urlField.text)
+                }
+                // What came of it just now is said below.
+                readonly property bool justNow: win.done && !backend.listed && backend.isCurrent(urlField.text)
+                visible: details.day !== undefined && !justNow && !backend.running && !win.listed && !(playlistBox.visible && playlistBox.checked)
+
+                Label {
+                    objectName: "beforeText"
+                    Layout.fillWidth: true
+                    text: !before.visible ? ""
+                          : !before.details.formats ? qsTr("There is no speech in it, so there is no transcript.")
+                          : before.details.folder ? qsTr("Done before, on %1, in %2").arg(before.details.day + " (" + before.details.formats + ")").arg(before.details.folder)
+                                                  : qsTr("Done before, on %1").arg(before.details.day + " (" + before.details.formats + ")")
+                    textFormat: Text.PlainText
+                    horizontalAlignment: Text.AlignLeft
+                    color: theme.accentText
+                    wrapMode: Text.Wrap
+                }
+                PlainButton {
+                    objectName: "beforeButton"
+                    text: qsTr("Open")
+                    visible: (before.details.folder || "") !== ""
+                    onClicked: backend.openDoneBefore(urlField.text)
+                }
+            }
+
             // A link copied while watching a playlist means either.
             CheckBox {
                 id: playlistBox
@@ -965,12 +999,18 @@ ApplicationWindow {
                             Layout.preferredWidth: 150
                             enabled: !backend.running
                             readonly property list<int> counts: [10, 25, 50, 100]
-                            model: [qsTr("All"), qsTr("None"), ...counts.map(each => qsTr("The first %1").arg(each))]
+                            // Those are left alone by all the others.
+                            readonly property bool offersBefore: backend.list.before > 0
+                            model: [qsTr("All"), qsTr("None"), ...counts.map(each => qsTr("The first %1").arg(each)),
+                                    ...(offersBefore ? [qsTr("Those done before")] : [])]
                             currentIndex: -1
                             displayText: qsTr("Select")
                             Accessible.name: qsTr("Select")
                             onActivated: index => {
-                                backend.list.tickFirst(index === 0 ? backend.list.total : index === 1 ? 0 : counts[index - 2])
+                                if (index === counts.length + 2)
+                                    backend.list.tickBefore()
+                                else
+                                    backend.list.tickFirst(index === 0 ? backend.list.total : index === 1 ? 0 : counts[index - 2])
                                 currentIndex = -1
                             }
                         }
@@ -1026,8 +1066,11 @@ ApplicationWindow {
                             required property int videoState
                             required property string note
                             required property int speakers
+                            required property string formats
+                            required property string file
                             // As in VideoList::State.
-                            readonly property bool open: videoState === 0 || videoState === 3
+                            readonly property bool before: videoState === 5
+                            readonly property bool open: videoState === 0 || videoState === 3 || before
                             readonly property bool there: videoState === 1
                             readonly property bool working: videoState === 2
                             readonly property bool failed: videoState === 3
@@ -1091,7 +1134,7 @@ ApplicationWindow {
                                         text: row.title
                                         textFormat: Text.PlainText
                                         horizontalAlignment: Text.AlignLeft
-                                        color: row.open || row.working ? theme.foreground : theme.quietText
+                                        color: (row.open && !row.before) || row.working ? theme.foreground : theme.quietText
                                         elide: Text.ElideRight
                                     }
                                     Label {
@@ -1104,6 +1147,15 @@ ApplicationWindow {
                                         font.pixelSize: 12
                                         elide: Text.ElideRight
                                     }
+                                }
+                                // In which formats it was ever saved.
+                                Label {
+                                    objectName: "formatsOf" + row.index
+                                    Layout.leftMargin: 8
+                                    visible: text !== ""
+                                    text: row.formats
+                                    color: theme.quietText
+                                    font.pixelSize: 12
                                 }
                                 Label {
                                     objectName: "speakersOf" + row.index
@@ -1120,6 +1172,25 @@ ApplicationWindow {
                                         onClicked: {
                                             videos.currentIndex = row.index
                                             voicesDialog.show(row.index)
+                                        }
+                                    }
+                                }
+                                // Its files are in another folder.
+                                Label {
+                                    objectName: "fileOf" + row.index
+                                    Layout.leftMargin: 8
+                                    visible: row.before && row.file !== ""
+                                    text: qsTr("Open")
+                                    color: theme.accentText
+                                    Accessible.role: Accessible.Button
+                                    Accessible.onPressAction: backend.openVideo(row.index)
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        anchors.margins: -8
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            videos.currentIndex = row.index
+                                            backend.openVideo(row.index)
                                         }
                                     }
                                 }

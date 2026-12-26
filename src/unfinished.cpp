@@ -16,9 +16,7 @@ constexpr int kVersion = 1;
 
 QJsonObject written(const Run &run) {
     const JobOptions &options = run.options;
-    QJsonArray videos, places;
-    for (const ListedVideo &video : run.collection.videos)
-        videos << QJsonArray{video.id, video.title, video.url, video.durationMs, video.section, int(video.obstacle)};
+    QJsonArray places;
     for (const int place : run.places)
         places << place;
     return {{"version", kVersion},
@@ -28,12 +26,7 @@ QJsonObject written(const Run &run) {
             {"files", QJsonArray::fromStringList(run.files)},
             {"login", run.login},
             {"places", places},
-            {"list", QJsonObject{{"id", run.collection.id},
-                                 {"title", run.collection.title},
-                                 {"channel", run.collection.channel},
-                                 {"url", run.collection.url},
-                                 {"sections", QJsonArray::fromStringList(run.collection.sections)},
-                                 {"videos", videos}}},
+            {"list", toJson(run.collection)},
             {"options", QJsonObject{{"transcript", options.transcript},
                                     {"audio", options.audio},
                                     {"video", options.video},
@@ -69,21 +62,9 @@ bool read(const QString &path, Run *run) {
     run->login = root.value("login").toString();
     run->started = QDateTime::fromString(root.value("started").toString(), Qt::ISODate);
 
-    const QJsonObject list = root.value("list").toObject(), from = root.value("options").toObject();
-    run->collection.id = list.value("id").toString();
-    run->collection.title = list.value("title").toString();
-    run->collection.channel = list.value("channel").toString();
-    run->collection.url = list.value("url").toString();
-    run->collection.sections = strings(list.value("sections"));
-    for (const QJsonValue &each : list.value("videos").toArray()) {
-        const QJsonArray video = each.toArray();
-        // A file someone changed must not lead out of the lists.
-        const int section = video.at(4).toInt(), obstacle = video.at(5).toInt();
-        if (section < 0 || section >= run->collection.sections.size() || obstacle < 0 || obstacle > ListedVideo::Silent)
-            return false;
-        run->collection.videos << ListedVideo{video.at(0).toString(), video.at(1).toString(), video.at(2).toString(),
-                                              qint64(video.at(3).toDouble()), section, ListedVideo::Obstacle(obstacle)};
-    }
+    const QJsonObject from = root.value("options").toObject();
+    if (!fromJson(root.value("list").toObject(), &run->collection))
+        return false;
     for (const QJsonValue &each : root.value("places").toArray())
         if (const int place = each.toInt(-1); place >= 0 && place < run->collection.videos.size())
             run->places << place;

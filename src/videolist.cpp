@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QLocale>
 #include <algorithm>
 
 #include "localfiles.h"
@@ -27,13 +28,17 @@ QVariant VideoList::data(const QModelIndex &index, int role) const {
         return entry.note.isEmpty() ? entry.folder : entry.note;
     case SpeakersRole:
         return entry.speakers;
+    case FormatsRole:
+        return labelOf(entry.kinds);
+    case FileRole:
+        return entry.file;
     }
     return {};
 }
 
 QHash<int, QByteArray> VideoList::roleNames() const {
     return {{TitleRole, "title"}, {DurationRole, "duration"}, {TickedRole, "ticked"}, {StateRole, "videoState"}, {NoteRole, "note"},
-            {SpeakersRole, "speakers"}};
+            {SpeakersRole, "speakers"}, {FormatsRole, "formats"}, {FileRole, "file"}};
 }
 
 int VideoList::ticked() const {
@@ -44,11 +49,15 @@ int VideoList::done() const {
     return int(std::count_if(m_entries.begin(), m_entries.end(), [](const Entry &entry) { return entry.state == There; }));
 }
 
+int VideoList::before() const {
+    return int(std::count_if(m_rows.begin(), m_rows.end(), [this](int place) { return m_entries[place].state == Before; }));
+}
+
 QVariantList VideoList::sections() const {
     QList<int> count(m_sections.size()), can(m_sections.size()), ticked(m_sections.size());
     for (const Entry &entry : m_entries) {
         ++count[entry.section];
-        can[entry.section] += entry.canTick();
+        can[entry.section] += entry.isDue() || entry.ticked;
         ticked[entry.section] += entry.ticked;
     }
     QVariantList list;
@@ -67,7 +76,7 @@ int VideoList::currentRow() const {
 }
 
 bool VideoList::matches(const Entry &entry) const {
-    if (m_finished == Hidden && entry.state == There)
+    if (m_finished == Hidden && entry.isFinished())
         return false;
     const QStringList words = m_filter.split(' ', Qt::SkipEmptyParts);
     return std::all_of(words.begin(), words.end(),
@@ -75,7 +84,7 @@ bool VideoList::matches(const Entry &entry) const {
 }
 
 bool VideoList::isBefore(int place, int other) const {
-    const bool done = m_entries[place].state == There, otherDone = m_entries[other].state == There;
+    const bool done = m_entries[place].isFinished(), otherDone = m_entries[other].isFinished();
     return m_finished == Last && done != otherDone ? otherDone : place < other;
 }
 
@@ -142,6 +151,27 @@ QString VideoList::noteOn(ListedVideo::Obstacle obstacle) {
     return {};
 }
 
+QString VideoList::labelOf(Kinds kinds) {
+    QStringList labels;
+    for (const Kind kind : kKinds) {
+        if (!kinds.testFlag(kind))
+            continue;
+        const QString name = kindName(kind);
+        labels << (kind == Kind::Sound ? tr("Audio") : kind == Kind::Picture || kind == Kind::SilentPicture ? tr("Video") : name.toUpper());
+    }
+    labels.removeDuplicates();
+    return labels.join(" · ");
+}
+
+QString VideoList::noteOn(const History::Entry &before) {
+    if (before.nobodySpeaks && !(before.kinds & (Kind::Markdown | Kind::Text | Kind::Subtitles)))
+        return tr("There is no speech in it, so there is no transcript.");
+    const QString day = QLocale().toString(before.when.date(), QLocale::ShortFormat);
+    const QMap<Kind, QString> files = before.present();
+    return files.isEmpty() ? tr("Done before, on %1").arg(day)
+                           : tr("Done before, on %1, in %2").arg(day, shortPath(QFileInfo(files.first()).path()));
+}
+
 void VideoList::grow(const Collection &collection) {
     m_sections = collection.sections;
     QList<int> rows;
@@ -174,22 +204,30 @@ void VideoList::grow(const Collection &collection) {
     emit totalsChanged();
 }
 
-void VideoList::compare(const Collection &collection, const JobOptions &options) {
+void VideoList::compare(const Collection &collection, const JobOptions &options, History *history) {
     // With nothing picked, nothing can be said about it.
     if (!options.wantsAnything())
         return;
     JobOptions here = options;
     here.outputDirectory = SavedFiles::folderFor(options.outputDirectory, collection);
     const SavedFiles files(here.outputDirectory);
+    if (history)
+        history->learn(files);
     for (int place = 0; place < m_entries.size(); ++place) {
         Entry &entry = m_entries[place];
         const ListedVideo &video = collection.videos[place];
         entry.speakers = files.speakers(video);
-        const State state = !files.missing(here, video).wantsAnything() ? There : video.canGet(bool(options.login)) ? Open : Unavailable;
-        if (state == entry.state || (state == Open && entry.state == Failed))
+        const History::Entry *before = history ? history->find(video) : nullptr;
+        entry.kinds = before ? before->kinds : files.kinds(video);
+        const State state = !files.missing(here, video).wantsAnything() ? There
+            : !video.canGet(bool(options.login))                        ? Unavailable
+            : before && before->covers(here, video)                     ? Before
+                                                                        : Open;
+        entry.file = state == Before ? before->present().values().value(0) : QString();
+        if (state == entry.state || (entry.state == Failed && entry.canTick() && (state == Open || state == Before)))
             continue;
         entry.state = state;
-        entry.note = state == There ? QString() : noteOn(video.obstacle);
+        entry.note = state == There ? QString() : state == Before ? noteOn(*before) : noteOn(video.obstacle);
         // Not everyone with a login is a member, so those videos are to be chosen.
         entry.ticked = state == Open && entry.section == 0 && video.obstacle == ListedVideo::None;
     }
@@ -266,6 +304,14 @@ void VideoList::setSpeakers(int place, int speakers) {
         emit dataChanged(index(row), index(row), {SpeakersRole});
 }
 
+void VideoList::setKinds(int place, Kinds kinds) {
+    if (place < 0 || place >= m_entries.size())
+        return;
+    m_entries[place].kinds = kinds;
+    if (const int row = int(m_rows.indexOf(place)); row >= 0)
+        emit dataChanged(index(row), index(row), {FormatsRole});
+}
+
 QList<int> VideoList::withSpeakers() const {
     QList<int> places;
     for (int place = 0; place < m_entries.size(); ++place)
@@ -288,16 +334,24 @@ void VideoList::tickFirst(int count) {
         entry.ticked = false;
     for (const int place : std::as_const(m_rows)) {
         Entry &entry = m_entries[place];
-        entry.ticked = entry.canTick() && count > 0;
+        entry.ticked = entry.isDue() && count > 0;
         count -= entry.ticked;
     }
+    refresh();
+}
+
+void VideoList::tickBefore() {
+    for (Entry &entry : m_entries)
+        entry.ticked = false;
+    for (const int place : std::as_const(m_rows))
+        m_entries[place].ticked = m_entries[place].state == Before;
     refresh();
 }
 
 void VideoList::tickSection(int section, bool on) {
     for (Entry &entry : m_entries)
         if (entry.section == section)
-            entry.ticked = on && entry.canTick();
+            entry.ticked = on && entry.isDue();
     refresh();
 }
 

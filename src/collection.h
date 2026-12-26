@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QDirIterator>
+#include <QJsonObject>
 #include <QList>
 #include <QObject>
 #include <QSet>
@@ -51,15 +53,30 @@ private:
     QSet<QString> m_known;
 };
 
+// For keeping one in a file; false when that makes no sense.
+QJsonObject toJson(const Collection &collection);
+bool fromJson(const QJsonObject &from, Collection *collection);
+
+// Brings a channel up to date with a look at the newest so many of each of its
+// sections. False when there may be more new ones than that.
+bool bringUpToDate(const Collection &known, const Collection &newest, int most, Collection *now);
+
 // Whether the link is to a video as part of a playlist, so it can mean either.
 bool isInPlaylist(const QString &url);
 
 bool isYouTube(const QString &url);
 // The id in a link to a YouTube video, or nothing.
 QString youTubeId(const QString &url);
+// "/@name" or "/channel/ID" in a link to a YouTube channel, or nothing.
+QString channelOf(const QString &url);
+// The links to all tabs of a channel, beginning with the one this link names; a
+// single one if it names none, which yt-dlp takes as all. Nothing if it isn't a
+// link to a YouTube channel.
+QStringList channelTabs(const QString &url);
 
 // Reads a list with yt-dlp, or files with ffprobe. A big channel takes a minute,
 // so the videos arrive a few at a time and can be used as they do.
+class KnownLists;
 class CollectionReader : public QObject {
     Q_OBJECT
 
@@ -69,6 +86,10 @@ public:
     // At most the first this many, or all with 0. The url may be the path of a
     // folder, for all sound and video in it and in the folders it holds.
     void start(const QString &url, const Login &login = {}, int most = 0);
+    // Also the other tabs of a channel, when the link is to one of them. One
+    // that is known is only asked for what is new, unless it is to be read anew;
+    // stopped at that, it is as it was.
+    void startWhole(const QString &url, const Login &login = {}, const KnownLists *lists = nullptr, bool anew = false);
     // Files, and what is in the folders among them.
     void startFiles(const QStringList &paths, int most = 0);
     // Has one that was read before, as if it had just arrived.
@@ -89,6 +110,10 @@ signals:
 
 private:
     void begin(int most);
+    void read(const QStringList &urls, const Login &login);
+    void readAll();
+    // What was read is all there is; false when something is missing from it.
+    bool keep(const QString &errors);
     void walk();
     void nextFile();
     void endFiles(const QString &failure = {});
@@ -101,6 +126,13 @@ private:
     int m_most = 0;
     bool m_onlyLists = false, m_stopped = false, m_wantsLogin = false;
     Collection m_collection;
+    // For a channel: its tabs, where it is kept, and what it was like while
+    // only its newest videos are looked at.
+    QStringList m_tabs;
+    Login m_login;
+    const KnownLists *m_lists = nullptr;
+    std::unique_ptr<Collection> m_before;
+    QDateTime m_whole;
     QString m_failure;
     Command m_command;
 };

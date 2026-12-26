@@ -3,6 +3,8 @@
 #include <QCollator>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -12,6 +14,7 @@
 #include <QUrlQuery>
 #include <algorithm>
 
+#include "knownlists.h"
 #include "localfiles.h"
 #include "ytdlp.h"
 
@@ -42,13 +45,14 @@ bool Collection::add(const QByteArray &json) {
             if (const QString handle = text("playlist_uploader_id"); !handle.isEmpty())
                 id = handle;
             title = channel;
-            static const QRegularExpression tab("/(videos|streams|shorts|featured)$");
+            static const QRegularExpression tab("(/(videos|streams|shorts|featured))?/*(\\?.*)?$");
             url.remove(tab);
         }
         if (title.isEmpty())
             title = id;
     }
-    const QString section = text("playlist_webpage_url").section('/', -1);
+    // It ends like the link that was given, so maybe with a slash.
+    const QString section = QUrl(text("playlist_webpage_url")).path().section('/', -1, -1, QString::SectionSkipEmpty);
     video.section = int(sections.indexOf(section));
     if (video.section < 0) {
         video.section = int(sections.size());
@@ -85,6 +89,121 @@ bool Collection::add(const Probe &file) {
     return true;
 }
 
+QJsonObject toJson(const Collection &collection) {
+    QJsonArray videos;
+    for (const ListedVideo &video : collection.videos)
+        videos << QJsonArray{video.id, video.title, video.url, video.durationMs, video.section, int(video.obstacle)};
+    return {{"id", collection.id},
+            {"title", collection.title},
+            {"channel", collection.channel},
+            {"url", collection.url},
+            {"sections", QJsonArray::fromStringList(collection.sections)},
+            {"videos", videos}};
+}
+
+bool fromJson(const QJsonObject &from, Collection *collection) {
+    *collection = {};
+    collection->id = from.value("id").toString();
+    collection->title = from.value("title").toString();
+    collection->channel = from.value("channel").toString();
+    collection->url = from.value("url").toString();
+    for (const QJsonValue &section : from.value("sections").toArray())
+        collection->sections << section.toString();
+    for (const QJsonValue &each : from.value("videos").toArray()) {
+        const QJsonArray video = each.toArray();
+        // A file someone changed must not lead out of the lists.
+        const int section = video.at(4).toInt(), obstacle = video.at(5).toInt();
+        if (section < 0 || section >= collection->sections.size() || obstacle < 0 || obstacle > ListedVideo::Silent)
+            return false;
+        collection->videos << ListedVideo{video.at(0).toString(), video.at(1).toString(), video.at(2).toString(),
+                                          qint64(video.at(3).toDouble()), section, ListedVideo::Obstacle(obstacle)};
+    }
+    return true;
+}
+
+namespace {
+
+// How many of the known ones a look at the newest has covered. Those that are
+// in both come in the same order, but for a few that were moved to the top, so
+// it goes by the most that do. None is taken to be so far apart from the one
+// before that it would need more deleted in between than were looked at.
+qsizetype reach(const QList<ListedVideo> &top, const QList<ListedVideo> &known, int most) {
+    QHash<QString, qsizetype> placeOf;
+    for (qsizetype i = 0; i < known.size(); ++i)
+        placeOf[known[i].id] = i;
+    struct Row {
+        qsizetype end;
+        int length;
+    };
+    QList<Row> rows;
+    Row best{-1, 0};
+    for (const ListedVideo &video : top) {
+        const qsizetype place = placeOf.value(video.id, -1);
+        if (place < 0)
+            continue;
+        Row row{place, place < most ? 1 : 0};
+        for (const Row &before : std::as_const(rows))
+            if (before.end < place && place - before.end <= most)
+                row.length = std::max(row.length, before.length + 1);
+        if (row.length == 0)
+            continue;
+        rows << row;
+        if (row.length > best.length || (row.length == best.length && row.end < best.end))
+            best = row;
+    }
+    return best.end + 1;
+}
+
+} // namespace
+
+bool bringUpToDate(const Collection &known, const Collection &newest, int most, Collection *now) {
+    *now = newest;
+    now->videos.clear();
+    QHash<QString, QString> sectionOf;
+    for (const ListedVideo &video : known.videos) {
+        const QString section = known.sections[video.section];
+        sectionOf[video.id] = section;
+        if (!now->sections.contains(section))
+            now->sections << section;
+    }
+    for (int section = 0; section < now->sections.size(); ++section) {
+        const auto of = [&](const Collection &collection) {
+            QList<ListedVideo> videos;
+            for (const ListedVideo &video : collection.videos)
+                if (collection.sections[video.section] == now->sections[section])
+                    videos << video;
+            return videos;
+        };
+        const QList<ListedVideo> top = of(newest);
+        QList<ListedVideo> rest = of(known);
+        QSet<QString> ids;
+        for (const ListedVideo &video : top)
+            ids << video.id;
+        const auto isNew = std::count_if(top.begin(), top.end(), [&](const ListedVideo &video) { return !sectionOf.contains(video.id); });
+        if (top.size() < most) {
+            // That is all of them.
+            rest.clear();
+        } else if (isNew == top.size()) {
+            return false;
+        } else {
+            // One that is missing between two that are there was deleted.
+            rest.remove(0, reach(top, rest, most));
+        }
+        rest.removeIf([&](const ListedVideo &video) { return ids.contains(video.id); });
+        for (ListedVideo video : top + rest) {
+            // It is in one section only, as when all is read.
+            if (sectionOf.value(video.id, now->sections[section]) != now->sections[section])
+                continue;
+            // By now it is over, or out.
+            if (!ids.contains(video.id) && (video.obstacle == ListedVideo::Live || video.obstacle == ListedVideo::Upcoming))
+                video.obstacle = ListedVideo::None;
+            video.section = section;
+            now->videos << video;
+        }
+    }
+    return true;
+}
+
 bool isInPlaylist(const QString &url) {
     const QUrl link(url);
     const QString list = QUrlQuery(link).queryItemValue("list");
@@ -108,6 +227,36 @@ QString youTubeId(const QString &url) {
     return id.match(named).hasMatch() ? named : path.match(link.path()).captured(1);
 }
 
+namespace {
+
+QRegularExpressionMatch matchChannel(const QString &url) {
+    static const QRegularExpression channel("^(/@[^/]+|/(?:channel|c|user)/[^/]+)(?:/(videos|streams|shorts|featured))?/*$");
+    return channel.match(isYouTube(url) ? QUrl(url).path(QUrl::FullyEncoded) : QString());
+}
+
+// How many of each tab tell what is new: as many as YouTube gives at a time.
+constexpr int kNewest = 30;
+
+} // namespace
+
+QString channelOf(const QString &url) { return matchChannel(url).captured(1); }
+
+QStringList channelTabs(const QString &url) {
+    const QRegularExpressionMatch match = matchChannel(url);
+    if (!match.hasMatch())
+        return {};
+    const QUrl link(url);
+    const QString base = link.scheme() + "://" + link.authority() + match.captured(1), named = match.captured(2);
+    // "featured" is what a browser says for the channel's front page.
+    if (named.isEmpty() || named == "featured")
+        return {base};
+    QStringList tabs{base + '/' + named};
+    for (const char *tab : {"videos", "streams", "shorts"})
+        if (named != QLatin1String(tab))
+            tabs << base + '/' + QLatin1String(tab);
+    return tabs;
+}
+
 CollectionReader::CollectionReader(const QString &ytDlp, const QString &ffprobe, QObject *parent)
     : QObject(parent), m_ytDlp(ytDlp), m_ffprobe(ffprobe) {}
 
@@ -115,6 +264,9 @@ void CollectionReader::begin(int most) {
     m_collection = {};
     m_failure.clear();
     m_most = most;
+    m_tabs.clear();
+    m_lists = nullptr;
+    m_before.reset();
     m_onlyLists = m_stopped = m_wantsLogin = false;
 }
 
@@ -195,11 +347,69 @@ void CollectionReader::start(const QString &url, const Login &login, int most) {
     if (running())
         return;
     begin(most);
-    const QStringList arguments = ytDlpBasics() + loginArguments(login, url)
-        + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j", "--", url};
+    read({url}, login);
+}
+
+void CollectionReader::startWhole(const QString &url, const Login &login, const KnownLists *lists, bool anew) {
+    const QStringList tabs = channelTabs(url);
+    if (tabs.isEmpty())
+        return start(url, login);
+    if (running())
+        return;
+    begin(0);
+    m_tabs = tabs;
+    m_login = login;
+    m_lists = lists;
+    m_before = std::make_unique<Collection>();
+    if (anew || !lists || !lists->read(url, m_before.get(), &m_whole))
+        m_before.reset();
+    readAll();
+}
+
+void CollectionReader::readAll() {
+    m_collection = {};
+    // The first kind is what is meant, also when the channel has none of it.
+    if (m_tabs.size() > 1)
+        m_collection.sections << m_tabs.first().section('/', -1);
+    if (!m_before)
+        m_whole = QDateTime::currentDateTime();
+    read(m_tabs, m_login);
+}
+
+bool CollectionReader::keep(const QString &errors) {
+    for (const QString &line : errors.split('\n'))
+        if ((line.startsWith("ERROR: ") && !line.contains("does not have a")) || line.contains("Incomplete data") || line.contains("Unable to download"))
+            return false;
+    if (m_before) {
+        Collection now;
+        if (!bringUpToDate(*m_before, m_collection, kNewest, &now))
+            return false;
+        m_collection = now;
+    }
+    if (m_lists)
+        m_lists->write(m_tabs.first(), m_collection, m_whole);
+    return true;
+}
+
+void CollectionReader::read(const QStringList &urls, const Login &login) {
+    const QString url = urls.first();
+    QStringList arguments = ytDlpBasics() + loginArguments(login, url) + QStringList{"--yes-playlist", "--flat-playlist", "--lazy-playlist", "-j"};
+    if (m_before)
+        arguments << "--playlist-items" << QString("1:%1").arg(kNewest);
     m_command.start(
-        m_ytDlp, arguments,
+        m_ytDlp, arguments + QStringList{"--"} + urls,
         [this, url, login](bool, const QByteArray &, const QString &errors) {
+            const bool isGood = !m_stopped && loginProblem(login, errors).isEmpty();
+            if (m_before && !isGood)
+                m_collection = *m_before;
+            const bool some = !m_collection.videos.isEmpty();
+            if (some && isGood && !m_tabs.isEmpty() && !keep(errors) && m_before) {
+                m_before.reset();
+                return readAll();
+            }
+            if (m_before && some)
+                emit grew();
+            m_before.reset();
             if (m_stopped)
                 m_failure = m_collection.videos.isEmpty() ? tr("Stopped") : QString();
             else if (const QString problem = loginProblem(login, errors); !problem.isEmpty())
@@ -222,7 +432,7 @@ void CollectionReader::start(const QString &url, const Login &login, int most) {
             // The "Playlists" tab of a channel.
             if (line.contains("\"ie_key\": \"YoutubeTab\""))
                 m_onlyLists = true;
-            else if (m_collection.add(line))
+            else if (m_collection.add(line) && !m_before)
                 emit grew();
             if (m_most > 0 && m_collection.videos.size() >= m_most)
                 m_command.stop();

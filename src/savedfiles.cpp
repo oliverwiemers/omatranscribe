@@ -17,6 +17,16 @@ const QStringList kPictures{"mkv", "mp4", "webm"}, kSounds{"opus", "m4a", "mp3",
 
 } // namespace
 
+Kinds kindOf(const SavedName &saved) {
+    for (const TranscriptFormat format : kTranscriptFormats)
+        if (saved.ending == fileEnding(format))
+            return Kind(int(format));
+    return kSounds.contains(saved.ending)  ? Kinds(Kind::Sound)
+        : !kPictures.contains(saved.ending) ? Kinds()
+        : saved.silent                      ? Kind::SilentPicture
+                                            : Kind::Picture;
+}
+
 bool readSavedName(const QString &name, SavedName *saved) {
     static const QRegularExpression pattern("^(?:.* )?\\[([^\\[\\]]+)\\]((?: \\([^()]*\\))*)\\.(\\w+)$"), copy("\\((\\d+)\\)$");
     const QRegularExpressionMatch match = pattern.match(name);
@@ -57,7 +67,7 @@ SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
         if (!readSavedName(name, &saved))
             continue;
         const QString id = saved.id;
-        m_files[id] << File{name, saved.ending, saved.copy, saved.silent};
+        m_files[id] << File{name, saved.ending, saved.copy, kindOf(saved)};
         QFile file(QDir(folder).filePath(name));
         if (saved.ending != "md" || !file.open(QIODevice::ReadOnly))
             continue;
@@ -67,8 +77,10 @@ SavedFiles::SavedFiles(const QString &folder) : m_folder(folder) {
             top += file.read(1 << 16);
         const FrontMatter front = readFrontMatter(QString::fromUtf8(top));
         const QHash<QString, QString> &values = front.values;
-        if (values.contains("url"))
+        if (values.contains("url")) {
             m_idsByUrl[values["url"]] = id;
+            m_urls[id] = values["url"];
+        }
         if (values.contains("title") && saved.copy > m_details.value(id).copy)
             m_details[id] = {values["title"], values["published"], values["duration"], front.speakers, saved.copy};
     }
@@ -105,28 +117,41 @@ QString SavedFiles::media(const ListedVideo &video) const {
     return {};
 }
 
-bool SavedFiles::hasMedia(const QString &id, const JobOptions &options) const {
-    const QList<File> files = m_files.value(id);
-    return std::any_of(files.begin(), files.end(), [&](const File &file) {
-        return options.video ? kPictures.contains(file.ending) && (file.silent != options.wantsSound())
-                             : kSounds.contains(file.ending);
-    });
+Kinds SavedFiles::kinds(const QString &id) const {
+    Kinds kinds;
+    for (const File &file : m_files.value(id))
+        kinds |= file.kind;
+    return kinds;
 }
 
-JobOptions SavedFiles::missing(const JobOptions &wanted, const ListedVideo &video) const {
+QMap<Kind, QString> SavedFiles::files(const QString &id) const {
+    QMap<Kind, QString> paths;
+    QMap<Kind, int> copies;
+    for (const File &file : m_files.value(id)) {
+        const auto kind = Kind(file.kind.toInt());
+        if (!file.kind || file.copy <= copies.value(kind))
+            continue;
+        copies[kind] = file.copy;
+        paths[kind] = QDir(m_folder).filePath(file.name);
+    }
+    return paths;
+}
+
+JobOptions leftOf(const JobOptions &wanted, Kinds there, const ListedVideo &video) {
     const JobOptions options = isLocal(video.url) ? wanted.forFile() : wanted;
-    const QString id = idOf(video);
     JobOptions left = options;
     if (options.transcript) {
         for (const TranscriptFormat format : kTranscriptFormats)
-            if (!transcript(id, format).isEmpty())
+            if (there.testFlag(Kind(int(format))))
                 left.formats.setFlag(format, false);
         // While one is missing, the job looks after the audio and video itself.
         if (left.formats)
             return left;
         left.transcript = false;
     }
-    const bool stays = !options.discardsAudio() && !hasMedia(id, options);
+    // A video without sound isn't one with it.
+    const Kind media = !options.video ? Kind::Sound : options.wantsSound() ? Kind::Picture : Kind::SilentPicture;
+    const bool stays = !options.discardsAudio() && !there.testFlag(media);
     left.audio = stays && options.wantsSound();
     left.video = stays && options.video;
     return left;

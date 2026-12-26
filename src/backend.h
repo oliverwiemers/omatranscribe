@@ -8,8 +8,10 @@
 #include <memory>
 
 #include "collection.h"
+#include "history.h"
 #include "job.h"
 #include "joiner.h"
+#include "knownlists.h"
 #include "localfiles.h"
 #include "queue.h"
 #include "speakernames.h"
@@ -74,6 +76,8 @@ class Backend : public QObject {
     // files, login }; empty when there is none. files tells that it is of one's
     // own, and login names the browser it used, which isn't chosen by itself.
     Q_PROPERTY(QVariantMap unfinished READ unfinished NOTIFY unfinishedChanged)
+    // Changes when doneBefore() may have another answer.
+    Q_PROPERTY(int historyRevision READ historyRevision NOTIFY historyChanged)
     Q_PROPERTY(TranscriptSearch *search READ search CONSTANT)
     Q_PROPERTY(Joiner *joiner READ joiner CONSTANT)
     // The voices in the transcript, as { name, share, sample }; for one of a list
@@ -147,6 +151,7 @@ public:
     QString listFolder() const { return m_listFolder; }
     QVariantMap listProgress() const;
     QVariantMap unfinished() const { return m_unfinished; }
+    int historyRevision() const { return m_history.revision(); }
     TranscriptSearch *search() { return &m_search; }
     Joiner *joiner() { return &m_joiner; }
     QVariantList voices() const;
@@ -168,6 +173,12 @@ public:
     Q_INVOKABLE static bool isInPlaylist(const QString &link);
     // Whether that is the path of a file or folder rather than a link.
     Q_INVOKABLE static bool isLocal(const QString &link);
+    // What was made of this video or file before, as { day, formats, folder };
+    // the folder is empty when that is gone, and all of it when there is none.
+    Q_INVOKABLE QVariantMap doneBefore(const QString &link) const;
+    Q_INVOKABLE void openDoneBefore(const QString &link);
+    // Whether that is the one video or file that was started last.
+    Q_INVOKABLE bool isCurrent(const QString &link) const;
     // What was dropped, chosen or opened with the app: one link or file goes
     // into the link field, and of several files there is a list at once.
     Q_INVOKABLE void take(const QStringList &sources);
@@ -176,7 +187,7 @@ public:
     // forgets about it. What is saved stays either way.
     Q_INVOKABLE void resume();
     Q_INVOKABLE void dismissUnfinished();
-    // Reads the list again, to see what is new.
+    // Reads all of the list again.
     Q_INVOKABLE void reload();
     Q_INVOKABLE void cancel();
     // The transcript, or else the media, of a video in the list.
@@ -207,6 +218,7 @@ signals:
     void jobChanged();
     void listChanged();
     void unfinishedChanged();
+    void historyChanged();
     void voicesChanged();
     void modelsChanged();
     void modelProgressChanged();
@@ -223,14 +235,16 @@ private:
     // Reading the list is the last thing that happened, and it went wrong. There
     // may be videos to start all the same.
     bool listFailed() const { return m_queue.state() == Queue::Idle && !m_reader.failure().isEmpty(); }
-    void readList(const QString &url, const QStringList &files = {});
+    void readList(const QString &url, const QStringList &files = {}, bool anew = false);
     void startList(const QList<int> &places);
     void findUnfinished();
+    bool wasDone(const Run &run, const ListedVideo &video) const;
     // Makes room for another link or list.
     void forgetList();
     void clearVoices();
     void nameNext();
     void compareList();
+    const History::Entry *historyOf(const QString &link) const;
     // Everything asked for has come to an end, one way or the other.
     void ended();
     void announce();
@@ -245,6 +259,7 @@ private:
     Job m_job, m_second;
     Queue m_queue;
     CollectionReader m_reader;
+    KnownLists m_known;
     LoginCheck m_loginCheck;
     QList<Login> m_logins;
     bool m_loginsSought = false;
@@ -253,6 +268,7 @@ private:
     QStringList m_listFiles; // chosen, instead of an url
     // The list is for a link that led to a single video too.
     bool m_listOnRequest = false;
+    History m_history;
     UnfinishedRuns m_runs;
     QString m_unfinishedKey;
     QVariantMap m_unfinished;

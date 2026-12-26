@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QLocale>
 #include <QMetaEnum>
 #include <QStandardPaths>
 #include <QTimer>
@@ -27,7 +28,9 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
                      : settingsFile,
                  QSettings::IniFormat),
       m_models(models), m_picker(picker), m_job(transcriber, models, tools), m_second(transcriber, models, tools),
-      m_queue(&m_job, &m_second), m_reader(tools.ytDlp, tools.ffprobe), m_loginCheck(tools.ytDlp),
+      m_queue(&m_job, &m_second), m_reader(tools.ytDlp, tools.ffprobe),
+      m_known(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/lists"), m_loginCheck(tools.ytDlp),
+      m_history(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/history.jsonl"),
       m_runs(settingsFile.isEmpty() ? QString() : QFileInfo(settingsFile).path() + "/unfinished") {
     // How someone likes their files is remembered. What to make of a link isn't:
     // every start offers a transcript.
@@ -67,6 +70,8 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
             return;
         if (m_job.isCollection())
             return readList(m_job.options().url);
+        m_history.add(m_job);
+        emit historyChanged();
         m_names = SpeakerNames(m_job.transcriptPaths(), m_job.speakerNames());
         for (const SpeakerSummary &speaker : summarizeSpeakers(m_job.transcript()))
             m_voices << Voice{{}, speaker.talkMs, speaker.sample};
@@ -93,6 +98,10 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
     connect(&m_queue, &Queue::finishedOne, this, [this](int place) {
         m_list.setTitle(place, job().video().title);
         if (job().stage() == Job::Done) {
+            const ListedVideo &video = m_queue.collection().videos[place];
+            m_history.add(job(), video.url);
+            if (const History::Entry *entry = m_history.find(video))
+                m_list.setKinds(place, entry->kinds);
             if (job().transcriptPaths().value(0).endsWith(".md"))
                 m_list.setSpeakers(place, int(job().speakerNames().size()));
             m_list.setState(place, VideoList::There, job().warnings().join(' '));
@@ -112,12 +121,20 @@ Backend::Backend(Transcriber *transcriber, ModelStore *models, FilePicker *picke
         connect(m_picker, &FilePicker::folderChosen, this, [this](const QString &folder) {
             m_options.outputDirectory = folder;
             m_settings.setValue("outputDirectory", folder);
+            m_history.learnFrom(folder);
+            emit historyChanged();
             emit optionsChanged();
         });
         connect(m_picker, &FilePicker::failed, this, &Backend::problem);
     }
-    // The window is there first: this looks at every file of the list.
-    QTimer::singleShot(0, this, &Backend::findUnfinished);
+    // The window is there first: this looks at every file of the list, and the
+    // first time at all there are.
+    QTimer::singleShot(0, this, [this] {
+        for (const QString &folder : {JobOptions::defaultOutputDirectory(), m_options.outputDirectory})
+            m_history.learnFrom(folder);
+        emit historyChanged();
+        findUnfinished();
+    });
 }
 
 void Backend::setTranscript(bool on) {
@@ -224,6 +241,9 @@ QString Backend::stage() const {
         case Queue::Idle:
             return "Listed";
         case Queue::Working:
+            // Between two, the job still says how the last one ended.
+            if (!job().running())
+                return listOfFiles() ? "Preparing" : "LookingUp";
             break;
         case Queue::Pausing:
             return "Pausing";
@@ -417,6 +437,33 @@ bool Backend::isListed(const QString &link, bool playlist) const {
     return (isLocal(link) ? localPath(link) : normalizedUrl(link)) == m_listUrl && (playlist || !m_listOnRequest);
 }
 
+const History::Entry *Backend::historyOf(const QString &link) const {
+    const QString path = localPath(link);
+    if (path.isEmpty())
+        return m_history.find({}, normalizedUrl(link));
+    return m_history.find(contentId(path), path);
+}
+
+QVariantMap Backend::doneBefore(const QString &link) const {
+    const History::Entry *entry = historyOf(link);
+    if (!entry)
+        return {};
+    const QMap<Kind, QString> files = entry->present();
+    return {{"day", QLocale().toString(entry->when.date(), QLocale::ShortFormat)},
+            {"formats", VideoList::labelOf(entry->kinds)},
+            {"folder", files.isEmpty() ? QString() : ::shortPath(QFileInfo(files.first()).path())}};
+}
+
+bool Backend::isCurrent(const QString &link) const {
+    return (isLocal(link) ? localPath(link) : normalizedUrl(link)) == m_job.options().url;
+}
+
+void Backend::openDoneBefore(const QString &link) {
+    const History::Entry *entry = historyOf(link);
+    if (const QMap<Kind, QString> files = entry ? entry->present() : QMap<Kind, QString>(); !files.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(files.first()));
+}
+
 void Backend::take(const QStringList &sources) {
     if (running())
         return;
@@ -464,7 +511,8 @@ void Backend::start(const QString &link, bool playlist) {
     forgetList();
     m_listOnRequest = playlist && isInPlaylist(link);
     emit listChanged();
-    if (m_listOnRequest)
+    // That a channel is a list needn't be looked up.
+    if (m_listOnRequest || !channelOf(normalizedUrl(link)).isEmpty())
         return readList(normalizedUrl(link));
     JobOptions options = m_options;
     options.url = link;
@@ -479,6 +527,12 @@ void Backend::startList(const QList<int> &places) {
     m_queue.start(m_options, m_reader.collection(), places);
 }
 
+// It was done since the list was started, also if it isn't in its folder anymore.
+bool Backend::wasDone(const Run &run, const ListedVideo &video) const {
+    const History::Entry *entry = m_history.find(video);
+    return entry && entry->when >= run.started && entry->covers(run.options, video);
+}
+
 void Backend::findUnfinished() {
     QVariantMap latest;
     Run run;
@@ -486,7 +540,8 @@ void Backend::findUnfinished() {
         run.options.outputDirectory = SavedFiles::folderFor(run.options.outputDirectory, run.collection);
         const SavedFiles files(run.options.outputDirectory);
         const auto done = std::count_if(run.places.begin(), run.places.end(), [&](int place) {
-            return !files.missing(run.options, run.collection.videos[place]).wantsAnything();
+            const ListedVideo &video = run.collection.videos[place];
+            return !files.missing(run.options, video).wantsAnything() || wasDone(run, video);
         });
         // Someone got the rest in another way.
         if (done == run.places.size() && m_runs.remove(m_unfinishedKey))
@@ -521,12 +576,16 @@ void Backend::resume() {
     emit taken(run.files.isEmpty() ? isLocal(run.url) ? shortPath(run.url) : run.url : QString(), run.playlist);
     m_reader.restore(run.collection);
     emit optionsChanged();
-    m_list.tick(run.places);
-    // What is done counts as part of it, but not what it takes a login for.
+    // What is done counts as part of it, but not what it takes a login for, nor
+    // what someone took out of the folder meanwhile.
+    const SavedFiles files(m_listFolder);
     QList<int> places;
-    for (const int place : std::as_const(run.places))
-        if (run.collection.videos[place].canGet(bool(m_options.login)))
+    for (const int place : std::as_const(run.places)) {
+        const ListedVideo &video = run.collection.videos[place];
+        if (video.canGet(bool(m_options.login)) && (!files.missing(m_options, video).wantsAnything() || !wasDone(run, video)))
             places << place;
+    }
+    m_list.tick(places);
     startList(places);
 }
 
@@ -551,14 +610,14 @@ void Backend::reload() {
     m_queue.reset();
     clearVoices();
     m_list.clear();
-    readList(m_listUrl, m_listFiles);
+    readList(m_listUrl, m_listFiles, true);
 }
 
-void Backend::readList(const QString &url, const QStringList &files) {
+void Backend::readList(const QString &url, const QStringList &files, bool anew) {
     m_listUrl = url;
     m_listFiles = files;
     if (files.isEmpty())
-        m_reader.start(url, m_options.login);
+        m_reader.startWhole(url, m_options.login, &m_known, anew);
     else
         m_reader.startFiles(files);
     emit listChanged();
@@ -568,9 +627,10 @@ void Backend::readList(const QString &url, const QStringList &files) {
 void Backend::compareList() {
     if (!listed() || running())
         return;
-    m_list.compare(m_reader.collection(), m_options);
+    m_list.compare(m_reader.collection(), m_options, &m_history);
     m_listFolder = SavedFiles::folderFor(m_options.outputDirectory, m_reader.collection());
     emit listChanged();
+    emit historyChanged();
 }
 
 void Backend::cancel() {
@@ -589,7 +649,9 @@ void Backend::openVideo(int row) {
         return;
     const SavedFiles files(m_listFolder);
     const ListedVideo &video = collection.videos[place];
-    if (const QString path = files.transcripts(video).value(0, files.media(video)); !path.isEmpty())
+    if (const QString path = files.transcripts(video).value(0, files.media(video)); path.isEmpty())
+        openDoneBefore(video.url);
+    else
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 

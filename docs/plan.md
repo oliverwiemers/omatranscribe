@@ -175,7 +175,7 @@ Die Antwort als eigener Absatz.
 
 - Das Rezept liegt in `package/PKGBUILD`. Es baut das letzte Release und ist zugleich die Liste der Abhängigkeiten für die Tests auf GitHub.
 - `bin/package` baut stattdessen den letzten Commit.
-- Seit dem 25.12.2026 ist das Repo öffentlich, mit dem Release v0.8.0. Bei Omarchy ist das Paket als [omarchy-pkgs #6683](https://github.com/omacom/omarchy-pkgs/pull/6683) eingereicht. Nach der Aufnahme verfolgt Omarchy neue Releases selbst.
+- Seit dem 25.12.2026 ist das Repo öffentlich, zuerst mit v0.8.0. Bei Omarchy ist das Paket als [omarchy-pkgs #6683](https://github.com/omacom/omarchy-pkgs/pull/6683) eingereicht. Nach der Aufnahme verfolgt Omarchy neue Releases selbst.
 - transcribe.cpp wird als fertiger Build in `/usr/lib/omatranscribe` mitgeliefert, die Modelle nicht.
 
 ### Browser-Cookies
@@ -216,6 +216,16 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 7. **Lokale Dateien:** erledigt am 24.12.2026. Eigene Audio- und Videodateien und ganze Ordner, per Dateiauswahl, Hineinziehen, Einfügen und Kommandozeile.
 
 8. **Große Sammlungen:** erledigt am 25.12.2026. Angefangene Listen nach einem Neustart fortsetzen, das nächste Video schon laden, alle Transkripte durchsuchen, ein ganzer Kanal in einer Datei.
+
+9. **Gedächtnis:** erledigt am 26.12.2026. Die App merkt sich, was in welchem Format schon erledigt ist, und zeigt bei jedem Link auf einen Kanal alle Reiter zur Auswahl. Die Liste eines Kanals behält sie und fragt nur nach neuen Videos.
+
+### Etappe 9 im Einzelnen
+
+- **Gedächtnis:** `~/.local/state/omatranscribe/history.jsonl` bekommt bei jedem Speichern eine Zeile mit Video, Datum und Dateien. Es liegt nicht in `~/.config`, weil es ständig wächst und verrät, was jemand ansieht, während Einstellungen oft in Dotfiles veröffentlicht werden. Fenster und Kommandozeile teilen es sich.
+- **Was früher erledigt wurde** und nicht im Zielordner liegt, ist in Listen nicht angehakt, sagt aber wann und wo, und lässt sich einzeln oder über "Schon früher Erledigte" wieder anhaken. Ein Format, das es noch nicht gab, zählt als offen. Ein einzelner Link wird immer bearbeitet, das Fenster weist nur darauf hin.
+- **Vorhandene Dateien:** Beim ersten Start liest die App den Zielordner und zwei Ebenen darunter ein, danach jeden Listenordner, den sie vergleicht. Das kostet bei 9.551 Einträgen und 10.000 gemerkten Videos rund 0,1 s.
+- **Reiter eines Kanals:** Ein Schrägstrich am Ende des Links warf Videos und Shorts in einen Topf, und ein Link auf `/videos` zeigte nur diese. Das Fenster liest jetzt immer alle Reiter, den aus dem Link zuerst, und nur der ist angehakt. Auf der Kommandozeile heißt ein Link auf `/videos` weiterhin nur diese.
+- **Gemerkte Kanäle:** Einen Kanal mit 9.551 Einträgen ganz zu lesen dauert 90 s, die 30 neuesten jedes Reiters 2 s. Das Fenster behält deshalb die Liste in `~/.cache/omatranscribe/lists` und führt sie mit den neuesten zusammen. Sind alle 30 neu, liest es den Kanal ganz, ebenso nach 7 Tagen und mit "Neu laden". Nur so fallen gelöschte Videos weiter unten auf und alte, die wieder öffentlich wurden. Nötig ist es auch, weil YouTube manchmal unvollständig antwortet: Bei einem Versuch fehlten auf einer Seite 44 von 60 Shorts, ohne Fehlermeldung. Playlists haben keine feste Reihenfolge und werden immer ganz gelesen, und auch die Kommandozeile liest immer alles.
 
 ### Etappe 8 im Einzelnen
 

@@ -46,7 +46,10 @@ omatranscribe get URL --items 1-20 --discard-audio --json
   Look there before you download anything: `~/Downloads/Omatranscribe` is the
   default place, and the person may have done the channel already.
 - The same command run again gets only what is missing. `status` tells of each video
-  whether it was `saved`, `present`, `failed` or is `unavailable`.
+  whether it was `saved`, `present`, `failed` or is `unavailable`. `done_before` means
+  that it was done and the files were moved or deleted since; `--again` makes them
+  anew, so ask before you use it. `list --json` says the same in advance: `done` has
+  the formats a video was ever saved in.
 
 ## Finding what was said
 

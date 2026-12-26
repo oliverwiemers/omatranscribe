@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "collection.h"
+#include "history.h"
 #include "job.h"
 #include "library.h"
 #include "localfiles.h"
@@ -71,7 +72,7 @@ first. Progress and errors go to stderr.
 Playlists and channels:
   omatranscribe list URL [--items LIST] [--json]
   omatranscribe get URL --items 1-10,15
-  omatranscribe get URL --all
+  omatranscribe get URL --all [--again]
 The numbers are those that list shows; a channel starts with its newest video.
 Each playlist or channel gets a folder of its own inside --output-dir, with an
 index.md that links every transcript in it. Videos that are already there are
@@ -80,6 +81,10 @@ stop the others. After the first 20 it starts one every 15 seconds at most, or
 YouTube would block it. A link to a channel's /videos, /streams or /shorts
 means only those. A link to a video inside a playlist means that video, or with
 --items or --all the playlist.
+What was done before is remembered, wherever its files are now: a video whose
+transcript was moved, deleted or saved to another folder is left out too. --again
+takes those as well. With --json, list says for each video in which formats it
+was "done". A link to one video always means that one.
 
 Your own files:
   omatranscribe get interview.m4a talk.mp4
@@ -321,7 +326,7 @@ QString readLogin(const QCommandLineParser &parser, Login *login) {
 }
 
 int runJob(const JobOptions &options, bool json);
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool json);
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json);
 
 int get(const QStringList &arguments) {
     QCommandLineParser parser;
@@ -332,6 +337,7 @@ int get(const QStringList &arguments) {
                        {"json", ""},
                        {"items", "", "list"},
                        {"all", ""},
+                       {"again", ""},
                        {"browser", "", "name"},
                        {"output-dir", "", "dir"},
                        {"format", "", "list", "md"},
@@ -353,6 +359,8 @@ int get(const QStringList &arguments) {
     const bool many = parser.isSet("items") || parser.isSet("all");
     if (many && links.size() > 1)
         return mistake("--items and --all take one playlist, channel or folder");
+    if (parser.isSet("again") && !many)
+        return mistake("--again goes with --items or --all; a single one is done again anyway");
     Items items;
     if (many && !items.read(parser.isSet("items") ? parser.value("items") : "1-"))
         return mistake("--items takes numbers like 1-10,15");
@@ -392,7 +400,7 @@ int get(const QStringList &arguments) {
     if (const QString problem = readLogin(parser, &options.login); !problem.isEmpty())
         return mistake(problem);
     if (many || links.size() > 1)
-        return runQueue(options, links, items, parser.isSet("json"));
+        return runQueue(options, links, items, parser.isSet("again"), parser.isSet("json"));
     return runJob(options, parser.isSet("json"));
 }
 
@@ -406,6 +414,7 @@ int runJob(const JobOptions &options, bool json) {
     QObject::connect(&job, &Job::changed, &job, [&] { line.show(stageText(job), job.progress()); });
     QObject::connect(&job, &Job::ended, &job, [&] {
         const bool ok = job.stage() == Job::Done;
+        History().add(job);
         for (const QString &warning : job.warnings())
             print(stderr, "Note: " + warning + '\n');
         if (job.stage() == Job::Failed)
@@ -429,7 +438,16 @@ int runJob(const JobOptions &options, bool json) {
     return QCoreApplication::exec();
 }
 
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool json) {
+// Knows what lies in the folder that is saved to, also from before there was a
+// history.
+History historyWith(const QString &outputDirectory) {
+    History history;
+    history.learnFrom(outputDirectory.isEmpty() ? JobOptions::defaultOutputDirectory() : outputDirectory);
+    return history;
+}
+
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool json) {
+    History history = historyWith(options.outputDirectory);
     EngineTranscriber transcriber;
     ModelStore models;
     Job first(&transcriber, &models, {}), second(&transcriber, &models, {});
@@ -481,10 +499,32 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
 
     const auto begin = [&] {
         QList<int> places;
+        int before = 0;
+        const QString parent = options.outputDirectory.isEmpty() ? JobOptions::defaultOutputDirectory() : options.outputDirectory;
+        const SavedFiles files(SavedFiles::folderFor(parent, collection));
+        history.learn(files);
         for (int place = 0; place < collection.videos.size(); ++place) {
             const ListedVideo &video = collection.videos[place];
             if (links.size() == 1 && !items.contains(place + 1))
                 continue;
+            const History::Entry *entryBefore = links.size() == 1 && !again ? history.find(video) : nullptr;
+            if (entryBefore && entryBefore->covers(options, video) && files.missing(options, video).wantsAnything()) {
+                const QMap<Kind, QString> there = entryBefore->present();
+                QStringList transcripts;
+                QString media;
+                for (auto it = there.begin(); it != there.end(); ++it) {
+                    if (it.key() < Kind::Sound)
+                        transcripts << it.value();
+                    else
+                        media = it.value();
+                }
+                QJsonObject result = entry(place, "done_before");
+                result.insert("transcripts", byEnding(transcripts));
+                result.insert("media", orNull(media));
+                results << result;
+                ++before;
+                continue;
+            }
             if (video.canGet(bool(options.login))) {
                 places << place;
                 continue;
@@ -493,6 +533,8 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             line.note("Left out: " + video.title + " (" + reason.toLower() + ')');
             results << entry(place, "unavailable", reason);
         }
+        if (before > 0)
+            line.note(QString("Left out %1 that were done before and are not in this folder. --again takes them too").arg(before));
         if (places.isEmpty() && results.isEmpty())
             return finish(QString("The list has only %1 videos.").arg(collection.videos.size()));
         queue.start(options, collection, places);
@@ -531,6 +573,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     QObject::connect(&queue, &Queue::finishedOne, &queue, [&](int place) {
         const Job &job = *queue.job();
         const bool ok = job.stage() == Job::Done;
+        history.add(job, collection.videos[place].url);
         QJsonObject result = resultObject(job);
         const QJsonObject listed = entry(place, ok ? "saved" : "failed");
         for (const char *key : {"status", "id", "title", "url", "file"})
@@ -572,6 +615,15 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     return QCoreApplication::exec();
 }
 
+// The formats something was saved in before.
+QJsonArray doneIn(const History::Entry *entry) {
+    QJsonArray names;
+    for (const Kind kind : kKinds)
+        if (entry && entry->kinds.testFlag(kind))
+            names << kindName(kind);
+    return names;
+}
+
 int list(const QStringList &arguments) {
     QCommandLineParser parser;
     parser.addOptions({{"items", "", "list", "1-"}, {"browser", "", "name"}, {"json", ""}});
@@ -590,6 +642,7 @@ int list(const QStringList &arguments) {
     CollectionReader reader("yt-dlp");
     onInterrupt(&reader, [&] { reader.stop(); });
     const bool json = parser.isSet("json");
+    const History history = historyWith({});
     QJsonArray videos;
     int shown = 0;
     // A big channel takes a while, so each is shown as it comes.
@@ -610,6 +663,7 @@ int list(const QStringList &arguments) {
                                       {"file", orNull(localPath(video.url))},
                                       {"duration_seconds", video.durationMs > 0 ? QJsonValue(double(video.durationMs) / 1000) : QJsonValue()},
                                       {"section", orNull(collection.sections.value(video.section))},
+                                      {"done", doneIn(history.find(video))},
                                       {"unavailable", video.canGet(bool(login)) ? QJsonValue() : orNull(obstacle)},
                                       {"members_only", video.obstacle == ListedVideo::Members}};
             else
