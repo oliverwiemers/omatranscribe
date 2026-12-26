@@ -317,6 +317,10 @@ QString listProblem(const CollectionReader &reader) {
     return !reader.failure().isEmpty() ? reader.failure() : reader.gap().isEmpty() ? QString() : "The list is incomplete: " + reader.gap();
 }
 
+// Whether another try may find more: not of a page that has no videos, nor of a
+// folder without any.
+bool isIncomplete(const CollectionReader &reader) { return reader.stopped() || !reader.gap().isEmpty(); }
+
 const char *const kLoginHint = " It may work with a login: add --browser NAME. omatranscribe browsers shows the names.";
 
 // The login that --browser asks for, or what is wrong with that.
@@ -480,7 +484,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             const bool many = !collection.id.isEmpty();
             const QJsonObject result{{"ok", failure.isEmpty() && queue.failed() == 0},
                                      {"error", orNull(failure)},
-                                     {"incomplete", !listProblem(reader).isEmpty()},
+                                     {"incomplete", isIncomplete(reader)},
                                      {"title", orNull(collection.title)},
                                      {"channel", orNull(collection.channel)},
                                      {"url", linkOrNull(collection.url)},
@@ -693,7 +697,7 @@ int list(const QStringList &arguments) {
         if (json)
             print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", failure.isEmpty()},
                                                                       {"error", orNull(failure)},
-                                                                      {"incomplete", !failure.isEmpty()},
+                                                                      {"incomplete", isIncomplete(reader)},
                                                                       {"id", orNull(collection.id)},
                                                                       {"title", orNull(collection.title)},
                                                                       {"channel", orNull(collection.channel)},
