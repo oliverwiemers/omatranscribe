@@ -78,10 +78,10 @@ Each playlist or channel gets a folder of its own inside --output-dir, with an
 index.md that links every transcript in it. Videos that are already there are
 skipped, so the same command goes on where it stopped. One that fails doesn't
 stop the others. If the list itself breaks off while it is read, the videos that
-were found are shown or fetched, and the exit code is 1. After the first 20 it starts one every 15 seconds at most, or
-YouTube would block it. A link to a channel's /videos, /streams or /shorts
-means only those. A link to a video inside a playlist means that video, or with
---items or --all the playlist.
+were found are shown or fetched, and the exit code is 1. After the first 20 it
+starts one every 15 seconds at most, or YouTube would block it. A link to a
+channel's /videos, /streams or /shorts means only those. A link to a video
+inside a playlist means that video, or with --items or --all the playlist.
 What was done before is remembered, wherever its files are now: a video whose
 transcript was moved, deleted or saved to another folder is left out too. --again
 takes those as well. With --json, list says for each video in which formats it
