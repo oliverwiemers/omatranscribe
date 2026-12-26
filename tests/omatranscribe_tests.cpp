@@ -3521,6 +3521,13 @@ private slots:
         QVERIFY(QFile::remove(studio.dir.filePath("bin/list-error")));
         QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 0);
         QVERIFY(!object().value("incomplete").toBool(true));
+        // Where there is nothing, another try finds nothing either.
+        QVERIFY(QDir().mkpath(studio.dir.filePath("empty")));
+        for (const QStringList &arguments : {QStringList{"list"}, QStringList{"get", "--all"}}) {
+            QCOMPARE(run(arguments + QStringList{studio.dir.filePath("empty"), "--json"}), 1);
+            const QJsonObject nothing = object();
+            QVERIFY(!nothing.value("error").toString().isEmpty() && !nothing.value("incomplete").toBool(true));
+        }
     }
 
     void commandLineRemembersChannels() {

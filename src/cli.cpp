@@ -80,10 +80,10 @@ Each playlist or channel gets a folder of its own inside --output-dir, with an
 index.md that links every transcript in it. Videos that are already there are
 skipped, so the same command goes on where it stopped. One that fails doesn't
 stop the others. If the list itself breaks off while it is read, the videos that
-were found are shown or fetched, and the exit code is 1. After the first 20 it starts one every 15 seconds at most, or
-YouTube would block it. A link to a channel's /videos, /streams or /shorts
-means only those. A link to a video inside a playlist means that video, or with
---items or --all the playlist.
+were found are shown or fetched, and the exit code is 1. After the first 20 it
+starts one every 15 seconds at most, or YouTube would block it. A link to a
+channel's /videos, /streams or /shorts means only those. A link to a video
+inside a playlist means that video, or with --items or --all the playlist.
 What was done before is remembered, wherever its files are now: a video whose
 transcript was moved, deleted or saved to another folder is left out too. --again
 takes those as well. With --json, list says for each video in which formats it
@@ -322,6 +322,10 @@ QString listProblem(const CollectionReader &reader) {
     return !reader.failure().isEmpty() ? reader.failure() : reader.gap().isEmpty() ? QString() : "The list is incomplete: " + reader.gap();
 }
 
+// Whether another try may find more: not of a page that has no videos, nor of a
+// folder without any.
+bool isIncomplete(const CollectionReader &reader) { return reader.stopped() || !reader.gap().isEmpty(); }
+
 // A whole channel is only asked for what is new since it was last read, as in the
 // window. A link to one of its tabs, or to its front page, means that alone here,
 // and is read as it is.
@@ -500,7 +504,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             const bool many = !collection.id.isEmpty();
             const QJsonObject result{{"ok", failure.isEmpty() && queue.failed() == 0},
                                      {"error", orNull(failure)},
-                                     {"incomplete", !listProblem(reader).isEmpty()},
+                                     {"incomplete", isIncomplete(reader)},
                                      {"title", orNull(collection.title)},
                                      {"channel", orNull(collection.channel)},
                                      {"url", linkOrNull(collection.url)},
@@ -717,7 +721,7 @@ int list(const QStringList &arguments) {
         if (json)
             print(stdout, QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", failure.isEmpty()},
                                                                       {"error", orNull(failure)},
-                                                                      {"incomplete", !failure.isEmpty()},
+                                                                      {"incomplete", isIncomplete(reader)},
                                                                       {"id", orNull(collection.id)},
                                                                       {"title", orNull(collection.title)},
                                                                       {"channel", orNull(collection.channel)},
