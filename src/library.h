@@ -4,6 +4,7 @@
 #include <QList>
 #include <QStringList>
 #include <atomic>
+#include <limits>
 
 // The transcripts in a folder taken together: to search them, and to put them
 // into one file for someone who takes few.
@@ -46,16 +47,20 @@ public:
 
 private:
     static qsizetype find(const QString &text, const QString &term, qsizetype from);
-    QStringList m_terms;
+    QStringList m_terms, m_folded;
 };
 
 struct Found {
     SavedTranscript transcript; // without its body
-    QList<Passage> passages;
+    QList<Passage> passages; // or none, when others come first and are enough
+    qsizetype count = 0; // of all there are
 };
 // Goes through the folder and those in it. What says it most often comes first,
-// and the newest of those that do so equally often.
-QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, const std::atomic<bool> &cancel);
+// and the newest of those that do so equally often. A common word is in most
+// paragraphs of all transcripts, so only the first that have that many
+// passages between them are sure to come with theirs.
+QList<Found> searchTranscripts(const QString &folder, const SearchTerms &terms, const std::atomic<bool> &cancel,
+                               qsizetype most = std::numeric_limits<qsizetype>::max());
 
 // The link that starts a video at that time, where the site is known to have
 // one, or else the plain link. Nothing for a file of one's own.

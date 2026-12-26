@@ -816,14 +816,14 @@ int search(const QStringList &arguments) {
         return mistake("there is no folder " + folder);
 
     const std::atomic<bool> cancel{false};
-    const QList<Found> found = searchTranscripts(folder, terms, cancel);
+    const QList<Found> found = searchTranscripts(folder, terms, cancel, limit);
     const bool json = parser.isSet("json");
     QJsonArray results;
     int shown = 0, all = 0;
     for (const Found &each : found) {
         const SavedTranscript &transcript = each.transcript;
         QJsonArray passages;
-        all += int(each.passages.size());
+        all += int(each.count);
         for (const Passage &passage : each.passages) {
             if (shown == limit)
                 break;

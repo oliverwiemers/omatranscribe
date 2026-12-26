@@ -19,6 +19,7 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -1594,6 +1595,48 @@ private slots:
         QCOMPARE(SearchTerms("needle").excerpt("A needle.", 200), QString("A needle."));
     }
 
+    // isIn() rules most texts out in a quicker way than it finds words, and what
+    // that misses, nobody would notice. places() goes without.
+    void nothingIsRuledOutByMistake() {
+        // Every character is found by all that differ from it in case only:
+        // s by the long ſ, k by the sign for Kelvin.
+        QHash<char32_t, QStringList> alike;
+        for (char32_t c = 1; c <= 0x10ffff; ++c)
+            if (!QChar::isSurrogate(c))
+                alike[QChar::toCaseFolded(c)] << QString::fromUcs4(&c, 1);
+        int compared = 0;
+        for (const QStringList &each : std::as_const(alike)) {
+            for (const QString &one : each.size() > 1 ? each : QStringList()) {
+                const SearchTerms term('"' + one + '"');
+                for (const QString &other : each) {
+                    QVERIFY2(!term.places(other).isEmpty() && term.isIn(other), qPrintable(one + " in " + other));
+                    ++compared;
+                }
+            }
+        }
+        QVERIFY(compared > 5000);
+
+        const QStringList pieces{"Straße", "STRASSE", "straẞe", "ſimple", "Simple", "\u212aelvin", "kelvin", "TAS\u212a", "taſk", "don’t", "DON'T", "’", "'",
+                                 "ΣΊΣΥΦΟΣ", "σίσυφος", "σίσυφοσ", "İstanbul", "ıstanbul", "istanbul", "Москва", "МОСКВА", "Ångström", "\u212bngström",
+                                 "u\u0308ber", "Über", "中文学习", "学习", "カタカナ", "ภาษาไทย", "𐐀𐐁", "𐐨𐐩", "😀", "👍🏽", "\ufffd", QString(QChar(0xd801)),
+                                 QString(QChar(0xdc00)), "ǅ", "ǆ", "ﬁne", "fine", "µm", "μm", "Ω", "\u2126", "churn", "Churn", "rate", "100%", "C++", QString(QChar(QChar::ByteOrderMark)), "\r"};
+        const QStringList between{" ", " ", " ", "", "\n", "\u00a0", "-"};
+        QRandomGenerator random(1);
+        const auto any = [&](const QStringList &list) { return list[random.bounded(list.size())]; };
+        int found = 0;
+        for (int i = 0; i < 5000; ++i) {
+            QString text, word = any(pieces);
+            for (int j = random.bounded(12); j >= 0; --j)
+                text += any(pieces) + any(between);
+            if (random.bounded(2))
+                word += any(between) + any(pieces);
+            const SearchTerms term('"' + word.left(1 + random.bounded(int(word.size()))) + '"');
+            QVERIFY2(term.isIn(text) == !term.places(text).isEmpty(), qPrintable(word + " in " + text));
+            found += term.isIn(text);
+        }
+        QVERIFY2(found > 500 && found < 4500, qPrintable(QString::number(found)));
+    }
+
     void passagesTellWhoAndWhen() {
         const auto told = [](const QString &body) {
             QStringList all;
@@ -1646,6 +1689,78 @@ private slots:
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("leim lack"), go).size() == 1);
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("published"), go).isEmpty()); // only what is said
         QVERIFY(searchTranscripts(dir.path(), SearchTerms("leim"), stop).isEmpty());
+    }
+
+    // Several are read at once, which is not to be seen in what comes out.
+    void transcriptsAreSearchedAsIfOneByOne() {
+        QTemporaryDir dir;
+        const QList<QByteArray> bodies{"Churn rate.", "churn\nrate", "Die Churn\r\nRate.\r\n\r\nchurn", "\xff\xc3 churn \xe2\x80", "Don’t \xe2\x84\xaa churn",
+                                       "**Ada** [00:00:05]\nChurn.\n\n[00:00:09] Rate, churn.", "Nichts.", "", "学习churn和"};
+        QStringList folders{dir.path()}, paths;
+        for (const char *name : {"A [a]", "B [b]", "C [c]"})
+            folders << dir.filePath(name);
+        QRandomGenerator random(1);
+        for (int i = 0; i < 300; ++i) {
+            const QString folder = folders[random.bounded(4)];
+            QVERIFY(QDir().mkpath(folder));
+            const QByteArray front = "---\npublished: 2026-01-0" + QByteArray::number(random.bounded(1, 9)) + "\n---\n\n";
+            write(folder + QString("/T [%1].md").arg(random.bounded(200)),
+                  (i % 20 ? "" : "\xef\xbb\xbf") + (i % 9 ? front : QByteArray()) + bodies[random.bounded(bodies.size())] + "\n\n" + bodies[random.bounded(bodies.size())]);
+        }
+        // Not to be read, or gone by the time it would be.
+        QVERIFY(QFile::setPermissions(transcriptsIn(folders[1]).first(), {}));
+        QVERIFY(QFile::link(dir.filePath("gone"), folders[2] + "/T [gone].md"));
+
+        for (const QString &folder : std::as_const(folders))
+            paths << transcriptsIn(folder);
+        for (const char *text : {"churn", "churn rate", "\"churn rate\"", "k", "don't", "学习", "niemals", "\ufffd"}) {
+            const SearchTerms terms(text);
+            QList<std::tuple<qsizetype, QString, QString>> expected;
+            QSet<QString> known;
+            for (const QString &path : std::as_const(paths)) {
+                SavedTranscript transcript;
+                SavedName saved;
+                if (!readTranscript(path, &transcript).isEmpty() || !terms.isIn(transcript.body))
+                    continue;
+                const QList<Passage> passages = passagesIn(transcript);
+                const auto count = std::count_if(passages.begin(), passages.end(), [&](const Passage &each) { return terms.isIn(each.text); });
+                QVERIFY(readSavedName(QFileInfo(path).fileName(), &saved));
+                if (count == 0 || known.contains(saved.id))
+                    continue;
+                known << saved.id;
+                expected << std::tuple(count, transcript.published, path);
+            }
+            std::stable_sort(expected.begin(), expected.end(), [](const auto &a, const auto &b) {
+                return std::pair(std::get<0>(a), std::get<1>(a)) > std::pair(std::get<0>(b), std::get<1>(b));
+            });
+            QList<std::tuple<qsizetype, QString, QString>> found;
+            const std::atomic<bool> go{false};
+            for (const Found &each : searchTranscripts(dir.path(), terms, go))
+                found << std::tuple(each.passages.size(), each.transcript.published, each.transcript.path);
+            QCOMPARE(found, expected);
+            QCOMPARE(found.isEmpty(), text == QByteArray("niemals"));
+
+            // With only so many wanted, the first come with theirs and the rest
+            // is counted.
+            const QList<Found> all = searchTranscripts(dir.path(), terms, go);
+            for (const int most : {1, 10, 100}) {
+                const QList<Found> some = searchTranscripts(dir.path(), terms, go, most);
+                QCOMPARE(some.size(), all.size());
+                qsizetype rows = 0, held = 0;
+                for (qsizetype i = 0; i < all.size(); ++i) {
+                    QCOMPARE(some[i].transcript.path, all[i].transcript.path);
+                    QCOMPARE(some[i].count, all[i].passages.size());
+                    held += some[i].passages.size();
+                    if (rows >= most)
+                        continue;
+                    QCOMPARE(some[i].passages.size(), all[i].passages.size());
+                    for (qsizetype j = 0; j < all[i].passages.size(); ++j, ++rows)
+                        QCOMPARE(some[i].passages[j].text, all[i].passages[j].text);
+                }
+                // No more of them than twice what was wanted, and a transcript.
+                QVERIFY2(held <= 2 * most + 4, qPrintable(QString::number(held)));
+            }
+        }
     }
 
     void transcriptsBecomeOneFile() {
