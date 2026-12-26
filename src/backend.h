@@ -52,7 +52,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString outputDirectory READ outputDirectory NOTIFY optionsChanged)
     Q_PROPERTY(bool running READ running NOTIFY jobChanged)
     // One word per Job::Stage, which the window puts into the user's language.
-    // With a list there are also Listing, Listed, and Pausing between two videos.
+    // With a list there are also Listing, Listed, and Pausing between two videos,
+    // or Offline while the network is gone.
     Q_PROPERTY(QString stage READ stage NOTIFY jobChanged)
     Q_PROPERTY(double progress READ progress NOTIFY jobChanged)
     Q_PROPERTY(QString title READ title NOTIFY jobChanged)

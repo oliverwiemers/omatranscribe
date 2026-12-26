@@ -97,13 +97,15 @@ public:
     bool isCollection() const { return m_isCollection; }
     // It failed at something that would fail the next video too.
     bool isStuck() const { return m_isStuck; }
+    // It failed because nobody answered, and left nothing behind.
+    bool isOffline() const { return m_isOffline; }
     // It had no login, and failed at something that may take one.
     bool wantsLogin() const { return m_wantsLogin; }
     QStringList warnings() const { return m_warnings; }
 
-    // name is the file's, without an ending.
-    static QStringList downloadArguments(const JobOptions &options, const QString &name,
-                                         const QString &workDirectory, const QString &infoFile);
+    // name is the file's, without an ending. inPieces is what the probe says.
+    static QStringList downloadArguments(const JobOptions &options, const QString &name, const QString &workDirectory,
+                                         const QString &infoFile, bool inPieces = false);
 
 signals:
     void changed();
@@ -152,7 +154,8 @@ private:
     Transcript m_transcript;
     QString m_mediaPath, m_failure;
     QStringList m_transcriptPaths, m_warnings;
-    bool m_ahead = false, m_isCollection = false, m_isStuck = false, m_wantsLogin = false;
+    bool m_ahead = false, m_isCollection = false, m_isStuck = false, m_isOffline = false, m_wantsLogin = false,
+         m_inPieces = false;
 
     std::unique_ptr<QTemporaryDir> m_work;
     Command m_command;

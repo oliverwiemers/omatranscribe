@@ -35,6 +35,9 @@ Probe readProbe(const QByteArray &json) {
         video.chapters << Chapter{qint64(chapter.value("start_time").toDouble() * 1000),
                                   chapter.value("title").toString().simplified()};
     }
+    // "https+https" for a picture and its sound.
+    for (const QString &protocol : root.value("protocol").toString().split('+', Qt::SkipEmptyParts))
+        probe.inPieces |= protocol != "https" && protocol != "http";
 
     const QString live = root.value("live_status").toString();
     if (video.id.isEmpty())

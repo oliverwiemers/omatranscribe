@@ -60,7 +60,7 @@ omatranscribe models                                # which are here, and how bi
 
 None of these need a display. `get` prints the path of each file it saved, or one JSON object with `--json`; progress and errors go to stderr. The exit code is 0 when all of it worked, 1 when something didn't, and 2 for a mistake in the command. `omatranscribe --help` lists every option.
 
-A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. `--again` takes those done before as well.
+A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. When the network goes away after the first video was saved, the run waits up to ten minutes for it. `--again` takes those done before as well.
 
 ### For agents
 

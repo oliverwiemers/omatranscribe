@@ -952,6 +952,31 @@ private slots:
         QVERIFY(!ytDlpIsStuck("WARNING: HTTP Error 429, retrying\nERROR: [youtube] x: Video unavailable"));
     }
 
+    void ytDlpSaysWhenNobodyAnswers() {
+        QVERIFY(ytDlpIsOffline("ERROR: [youtube] x: Failed to resolve 'www.youtube.com' ([Errno -3] Temporary failure in name resolution)"));
+        QVERIFY(ytDlpIsOffline("ERROR: \r[download] Got error: Failed to establish a new connection: [Errno 111] Connection refused. Giving up after 10 retries"));
+        QVERIFY(ytDlpIsOffline("ERROR: [youtube] x: 'Connection to www.youtube.com timed out. (connect timeout=10.0)'"));
+        QVERIFY(ytDlpIsOffline("ERROR: [generic] Unable to download webpage: ConnectionResetError(104, 'Connection reset by peer')"));
+        // Somebody did, and said no.
+        QVERIFY(!ytDlpIsOffline("ERROR: [youtube] x: Unable to download API page: HTTP Error 429: Too Many Requests"));
+        QVERIFY(!ytDlpIsOffline("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot. Use --cookies"));
+        QVERIFY(!ytDlpIsOffline("ERROR: unable to write data: [Errno 28] No space left on device"));
+        QVERIFY(!ytDlpIsOffline("WARNING: Connection refused. Retrying (1/3)...\nERROR: [youtube] x: Video unavailable"));
+    }
+
+    void ytDlpWaitsBetweenItsTries() {
+        const QString always = ytDlpBasics().join(' ');
+        QVERIFY(always.contains("--retry-sleep extractor:exp=") && always.contains("--socket-timeout "));
+        const auto arguments = [](bool inPieces) { return Job::downloadArguments({}, "x", "/w", "/i", inPieces).join(' '); };
+        QVERIFY(arguments(false).contains("--retry-sleep http:exp="));
+        // It would wait for each piece anew, and never get to say what is wrong.
+        QVERIFY(!arguments(true).contains("http:exp="));
+        QVERIFY(!readProbe("{\"id\": \"x\"}").inPieces);
+        QVERIFY(!readProbe("{\"id\": \"x\", \"protocol\": \"https+https\"}").inPieces);
+        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"m3u8_native\"}").inPieces);
+        QVERIFY(readProbe("{\"id\": \"x\", \"protocol\": \"https+http_dash_segments\"}").inPieces);
+    }
+
     void browsersWithALoginAreFound() {
         const Browsers browsers;
         QVERIFY(findLogins().isEmpty());
@@ -1834,6 +1859,85 @@ private slots:
         QCOMPARE(queue.state(), Queue::Failed);
         QCOMPARE(queue.failed(), 5);
         QVERIFY(queue.failure().contains("Something new"));
+    }
+
+    void queueWaitsForTheNetwork() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c"};
+        const Collection list = course(ids);
+        studio.list(ids);
+        const QByteArray gone = "ERROR: [youtube] b: Failed to establish a new connection: [Errno 111] Connection refused\n";
+        const auto job = studio.job();
+        Queue queue(job.get());
+        QSignalSpy ended(&queue, &Queue::ended), finished(&queue, &Queue::finishedOne);
+        const auto again = [&] { return QDir(studio.folder()).removeRecursively(); };
+
+        // It was there for the first one, so the second is tried until it's back.
+        studio.touch("error-b", gone);
+        queue.setPatience(50, 600000);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_VERIFY_WITH_TIMEOUT(studio.calls() >= 5 && queue.isOffline(), 10000);
+        QCOMPARE(queue.state(), Queue::Pausing);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(queue.failed(), 0);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 3);
+        QCOMPARE(finished.count(), 3);
+        QVERIFY(studio.has("b", ".md") && !queue.isOffline());
+
+        // Stopping doesn't wait for it.
+        QVERIFY(again());
+        studio.touch("error-b", gone);
+        queue.setPatience(600000, 600000);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_VERIFY_WITH_TIMEOUT(queue.isOffline(), 10000);
+        queue.cancel();
+        QCOMPARE(queue.state(), Queue::Cancelled);
+        QCOMPARE(ended.count(), 2);
+
+        // Nor does it wait forever, and then says why.
+        QVERIFY(again());
+        queue.setPatience(1, 0);
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.state(), Queue::Failed);
+        QCOMPARE(queue.failed(), 1);
+        QVERIFY(queue.failure().contains("Connection refused") && !queue.isOffline());
+
+        // One that alone gets no answer doesn't keep the others.
+        QVERIFY(again());
+        studio.touch("error-b", "ERROR: [youtube] b: The read operation timed out\n");
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 4, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 2);
+
+        // The patience is for all of them together, not for each.
+        QVERIFY(again());
+        studio.touch("error-c", "ERROR: [youtube] c: The read operation timed out\n");
+        const int before = studio.calls();
+        queue.start(studio.options(), list, {0, 1, 2});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 5, 10000);
+        QCOMPARE(queue.failed(), 2);
+        QCOMPARE(studio.calls(), before + 5); // two for a, two for b, one for c
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-c")));
+
+        // A network that never was there, or a site that has had enough: no
+        // second try.
+        queue.setPatience(1, 600000);
+        for (const QByteArray &error : {gone, QByteArray("ERROR: [youtube] b: HTTP Error 429: Too Many Requests\n")}) {
+            const bool refused = error != gone;
+            QVERIFY(again());
+            QFile::remove(studio.dir.filePath("bin/error-a"));
+            studio.touch(refused ? "error-b" : "error-a", error);
+            const int calls = studio.calls();
+            queue.start(studio.options(), list, {0, 1, 2});
+            QTRY_VERIFY_WITH_TIMEOUT(!queue.running(), 10000);
+            QCOMPARE(queue.state(), Queue::Failed);
+            QCOMPARE(studio.calls(), calls + (refused ? 3 : 1));
+        }
     }
 
     void queueGoesOnPastMembersVideos() {
@@ -3117,6 +3221,25 @@ private slots:
         Backend later(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
         QTest::qWait(50);
         QVERIFY(later.unfinished().isEmpty());
+    }
+
+    void backendTellsWhenTheNetworkIsGone() {
+        Studio studio;
+        studio.list({"a", "b"});
+        studio.touch("error-b", "ERROR: [youtube] b: Failed to resolve 'www.youtube.com'\n");
+        const QString link = "https://www.youtube.com/playlist?list=PL1", settings = studio.dir.filePath("settings.ini");
+        QVERIFY(write(settings, "[General]\noutputDirectory=" + studio.out.toUtf8() + "\nformats=1\n"));
+        Backend backend(&studio.transcriber, studio.models.get(), nullptr, studio.tools, settings);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Listed"), 10000);
+        backend.start(link);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.stage(), QString("Offline"), 10000);
+        QVERIFY(backend.running() && backend.failure().isEmpty());
+        backend.cancel();
+        QCOMPARE(backend.stage(), QString("Cancelled"));
+        // It is offered again later.
+        QCOMPARE(backend.unfinished()["done"].toInt(), 1);
+        QCOMPARE(backend.unfinished()["count"].toInt(), 2);
     }
 
     void backendRemembersWhatWasDone() {
