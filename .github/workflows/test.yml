@@ -65,3 +65,16 @@ jobs:
           su tester -c 'bin/package --nocheck'
           pacman -U --noconfirm build/package/*.pkg.tar.*
           su tester -c 'cd && omatranscribe --version && omatranscribe models && omatranscribe skill >/dev/null'
+
+  mac:
+    name: Build and test (macOS, command line)
+    # No window there, and no model or GPU here: bin/test-mac does without.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install what the command line needs
+        run: brew install qtbase pkgconf ffmpeg yt-dlp
+
+      - name: Build and test
+        run: bin/test-mac
