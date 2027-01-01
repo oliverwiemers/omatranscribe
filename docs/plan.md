@@ -1,6 +1,6 @@
 # omatranscribe: Idee und Plan
 
-Stand: 25.12.2026. Status: Alle acht Etappen sind fertig.
+Stand: 1.1.2027. Status: Alle elf Etappen sind fertig.
 
 ## Ziel
 
@@ -221,6 +221,18 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 9. **Gedächtnis:** erledigt am 26.12.2026. Die App merkt sich, was in welchem Format schon erledigt ist, und zeigt bei jedem Link auf einen Kanal alle Reiter zur Auswahl. Die Liste eines Kanals behält sie und fragt nur nach neuen Videos.
 
 10. **Tempo:** erledigt am 26.12.2026. Eigene Ordner, bekannte Kanäle, Suche und lange Aufnahmen brauchen einen Bruchteil der Zeit oder des Speichers, und ein kurzer Netzausfall kostet keine Liste mehr.
+
+11. **Mac, nur Kommandozeile:** erledigt am 1.1.2027. Auf Apple Silicon läuft die Kommandozeile mit Metal, ohne Fenster, auch als Hilfsprogramm einer anderen App.
+
+### Etappe 11 im Einzelnen
+
+Gemessen auf einem Mac mini M4.
+
+- **Ohne Fenster:** `OMATRANSCRIBE_GUI=OFF` braucht von Qt nur Core und Network. Unter Linux ändert sich nichts.
+- **Für andere Programme:** `--models-dir` und `--progress json` gelten überall. Installiert sind `bin/` und `lib/` zusammen verschiebbar.
+- **Anders als unter Linux:** Kein `pipe2` und kein `/proc`, die Bibliotheken von ffmpeg liegen bei Homebrew, und eine aus dem Dock gestartete App hat Homebrew nicht im `PATH`.
+- **Zeiten:** ein Video von 19 s in 4 s, drei Videos einer Playlist mit je rund einer Minute in 22 s, jeweils ab Link mit Parakeet und Sprechererkennung.
+- **Offen:** Die Anmeldung über einen Browser ist nur mit nachgestellten Profilen getestet.
 
 ### Etappe 10 im Einzelnen
 
