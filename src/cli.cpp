@@ -260,9 +260,9 @@ public:
         else
             progress("models " + key, "models", fields);
     }
-    void stage(int index, int total, const VideoInfo &video, const QString &title, const QString &name, double done) {
+    void stage(int index, int total, const QString &id, const QString &title, const QString &name, double done) {
         progress(QString("%1 %2").arg(name).arg(index), "stage",
-                 {{"index", index}, {"total", total}, {"id", orNull(video.id)}, {"title", orNull(title)}, {"stage", name}, {"progress", share(done)}});
+                 {{"index", index}, {"total", total}, {"id", orNull(id)}, {"title", orNull(title)}, {"stage", name}, {"progress", share(done)}});
     }
     // result is as get --json has it.
     void video(int index, int total, const QJsonObject &result, const QStringList &files) {
@@ -281,7 +281,8 @@ public:
         m_timer.stop();
         if (m_held.isEmpty())
             return;
-        send(m_heldEvent, std::exchange(m_held, {}));
+        m_sent = std::exchange(m_held, {});
+        send(m_heldEvent, m_sent);
         m_since.start();
     }
 
@@ -302,6 +303,12 @@ private:
             return;
         m_waiting.clear();
         constexpr int between = 200;
+        // Nothing new isn't news, and takes back what was held.
+        if (which == m_which && fields == m_sent) {
+            m_timer.stop();
+            m_held = {};
+            return;
+        }
         if (which == m_which && m_since.elapsed() < between) {
             m_heldEvent = name;
             m_held = fields;
@@ -313,12 +320,13 @@ private:
         m_timer.stop();
         m_held = {};
         send(name, fields);
+        m_sent = fields;
         m_since.start();
     }
 
     const bool m_terminal = ::isatty(STDERR_FILENO);
     QString m_shown, m_which, m_waiting, m_heldEvent;
-    QJsonObject m_held;
+    QJsonObject m_held, m_sent;
     QElapsedTimer m_since;
     QTimer m_timer;
 };
@@ -587,7 +595,7 @@ int runJob(const JobOptions &options, bool json) {
     onInterrupt(&job, [&job] { job.cancel(); });
     ProgressLine line;
     const auto stage = [&](const QString &name, double progress) {
-        line.stage(1, 1, job.video(), job.video().title, name, progress);
+        line.stage(1, 1, job.video().id, job.video().title, name, progress);
     };
     QObject::connect(&job, &Job::changed, &job, [&] {
         line.show(stageText(job), job.progress());
@@ -771,15 +779,17 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             line.waiting(why);
         } else if (job.running()) {
             line.show(at + (title.isEmpty() ? "" : title + ": ") + stageText(job), job.progress());
+            // Until it was looked up, the list knows which it is.
+            const QString id = job.video().id.isEmpty() ? collection.videos.value(queue.place()).id : job.video().id;
             if (const QString name = stageName(job); !name.isEmpty())
-                line.stage(numbers.value(queue.place()), int(numbers.size()), job.video(), title, name, job.progress());
+                line.stage(numbers.value(queue.place()), int(numbers.size()), id, title, name, job.progress());
         }
     };
     for (const Job *each : {&first, &second}) {
         QObject::connect(each, &Job::changed, &queue, show);
         QObject::connect(each, &Job::saving, &queue, [&] {
             const Job &job = *queue.job();
-            line.stage(numbers.value(queue.place()), int(numbers.size()), job.video(), job.video().title, "saving", -1);
+            line.stage(numbers.value(queue.place()), int(numbers.size()), job.video().id, job.video().title, "saving", -1);
         });
     }
     QObject::connect(&models, &ModelStore::progressed, &queue, [&] { line.model(models); });
