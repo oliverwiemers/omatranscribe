@@ -64,8 +64,13 @@ struct Family {
 };
 
 void findChromium(const Family &family, QList<Login> *logins) {
+#ifdef Q_OS_MACOS
+    // There is the one Keychain.
+    const QString keyring;
+#else
     // yt-dlp only knows the keyrings of the big desktops by itself.
     const QString keyring = qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("KDE") ? "" : "+gnomekeyring";
+#endif
     // Its times count microseconds from 1601.
     const QByteArray query = "SELECT name, substr(encrypted_value, 1, 3) FROM cookies"
                              " WHERE host_key IN ('.youtube.com', 'www.youtube.com') AND (expires_utc = 0 OR expires_utc > "
@@ -131,6 +136,19 @@ void findFirefox(const Family &family, QList<Login> *logins) {
 } // namespace
 
 QList<Login> findLogins() {
+#ifdef Q_OS_MACOS
+    // By HOME, which Qt's standard folders don't go by on a Mac.
+    const QString support = QDir::homePath() + "/Library/Application Support/";
+    const QList<Family> chromium{{"brave", "Brave", {support + "BraveSoftware/Brave-Browser"}},
+                                 {"brave-origin", "Brave Origin", {support + "BraveSoftware/Brave-Origin"}},
+                                 {"chrome", "Chrome", {support + "Google/Chrome"}},
+                                 {"chromium", "Chromium", {support + "Chromium"}},
+                                 {"edge", "Edge", {support + "Microsoft Edge"}},
+                                 {"vivaldi", "Vivaldi", {support + "Vivaldi"}}};
+    const QList<Family> firefox{{"firefox", "Firefox", {support + "Firefox/Profiles"}},
+                                {"librewolf", "LibreWolf", {support + "librewolf/Profiles"}},
+                                {"zen", "Zen", {support + "zen/Profiles"}}};
+#else
     const QString config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + '/', home = QDir::homePath() + '/';
     const QList<Family> chromium{{"brave", "Brave", {config + "BraveSoftware/Brave-Browser"}},
                                  {"brave-origin", "Brave Origin", {config + "BraveSoftware/Brave-Origin"}},
@@ -143,6 +161,7 @@ QList<Login> findLogins() {
                                   home + ".var/app/org.mozilla.firefox/.mozilla/firefox"}},
                                 {"librewolf", "LibreWolf", {config + "librewolf/librewolf", home + ".librewolf"}},
                                 {"zen", "Zen", {config + "zen", home + ".zen"}}};
+#endif
     QList<Login> logins;
     for (const Family &family : chromium)
         findChromium(family, &logins);

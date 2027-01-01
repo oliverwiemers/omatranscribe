@@ -21,6 +21,10 @@ void Command::start(const QString &program, const QStringList &arguments, Finish
     // then stops everything in order.
     QProcess::UnixProcessParameters parameters;
     parameters.flags = QProcess::UnixProcessFlag::CreateNewSession;
+#ifdef Q_OS_MACOS
+    // Or it could inherit a pipe that Sound is just making, and keep it open.
+    parameters.flags |= QProcess::UnixProcessFlag::CloseFileDescriptors;
+#endif
     process->setUnixProcessParameters(parameters);
     process->setStandardInputFile(QProcess::nullDevice());
 

@@ -10,8 +10,15 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef Q_OS_MACOS
+#include <libproc.h>
+#endif
 
 #include "audio.h"
+
+#ifdef Q_OS_MACOS
+extern "C" char **environ;
+#endif
 
 namespace {
 
@@ -22,6 +29,21 @@ constexpr size_t kBlocksAhead = 24;
 constexpr qsizetype kKept = 240 * kSampleRate;
 
 QString systemError(int number) { return QString::fromLocal8Bit(std::strerror(number)); }
+
+// A pipe that no program started meanwhile gets to keep open.
+bool openPipe(int ends[2]) {
+#ifdef Q_OS_MACOS
+    // There is no pipe2() here. What QProcess starts is told to close all it
+    // doesn't need, see command.cpp.
+    if (::pipe(ends) != 0)
+        return false;
+    ::fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#else
+    return ::pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
 
 } // namespace
 
@@ -58,9 +80,9 @@ void Sound::open() {
 // it is sent.
 QString Sound::launch(int *out, int *errors) {
     int sound[2], text[2];
-    if (::pipe2(sound, O_CLOEXEC) != 0)
+    if (!openPipe(sound))
         return systemError(errno);
-    if (::pipe2(text, O_CLOEXEC) != 0) {
+    if (!openPipe(text)) {
         const int problem = errno;
         ::close(sound[0]);
         ::close(sound[1]);
@@ -78,8 +100,16 @@ QString Sound::launch(int *out, int *errors) {
     struct stat held, named;
     if (m_total >= 0 && m_file.isOpen() && ::fstat(m_file.handle(), &held) == 0
         && (::stat(media.constData(), &named) != 0 || named.st_ino != held.st_ino || named.st_dev != held.st_dev)) {
+#ifdef Q_OS_MACOS
+        // Here /dev/fd shares the position with us, and a dup2() of a
+        // descriptor onto its own number doesn't hand it on.
+        ::lseek(m_file.handle(), 0, SEEK_SET);
+        posix_spawn_file_actions_addinherit_np(&files, m_file.handle());
+        media = "/dev/fd/" + QByteArray::number(m_file.handle());
+#else
         posix_spawn_file_actions_adddup2(&files, m_file.handle(), 3);
         media = "/proc/self/fd/3";
+#endif
     }
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
@@ -252,12 +282,38 @@ double Sound::fraction(qsizetype samples) const {
 
 // From how much of the file ffmpeg took for what it has given so far.
 double Sound::guessedTotal() const {
-    QFile counts(QString("/proc/%1/io").arg(m_pid));
-    if (m_pid <= 0 || m_fileSize <= 0 || !counts.open(QIODevice::ReadOnly))
+    if (m_pid <= 0 || m_fileSize <= 0)
         return -1;
-    const double taken = counts.readLine().mid(int(std::strlen("rchar: "))).trimmed().toDouble();
+    const double taken = double(bytesTaken());
     return taken > 0 ? double(m_loaded) * std::max(1.0, double(m_fileSize) / taken) : -1;
 }
+
+#ifdef Q_OS_MACOS
+// A Mac doesn't count what a program has read, but tells how far it is in each
+// file it has open.
+qint64 Sound::bytesTaken() const {
+    struct stat held;
+    if (!m_file.isOpen() || ::fstat(m_file.handle(), &held) != 0)
+        return 0;
+    proc_fdinfo open[64];
+    const int size = ::proc_pidinfo(m_pid, PROC_PIDLISTFDS, 0, open, sizeof open);
+    for (int i = 0; i < size / int(sizeof *open); ++i) {
+        vnode_fdinfo file;
+        if (open[i].proc_fdtype == PROX_FDTYPE_VNODE
+            && ::proc_pidfdinfo(m_pid, open[i].proc_fd, PROC_PIDFDVNODEINFO, &file, sizeof file) == int(sizeof file)
+            && file.pvi.vi_stat.vst_ino == held.st_ino && file.pvi.vi_stat.vst_dev == uint32_t(held.st_dev))
+            return file.pfi.fi_offset;
+    }
+    return 0;
+}
+#else
+qint64 Sound::bytesTaken() const {
+    QFile counts(QString("/proc/%1/io").arg(m_pid));
+    if (!counts.open(QIODevice::ReadOnly))
+        return 0;
+    return counts.readLine().mid(int(std::strlen("rchar: "))).trimmed().toLongLong();
+}
+#endif
 
 void Sound::stop() {
     const std::lock_guard lock(m_mutex);

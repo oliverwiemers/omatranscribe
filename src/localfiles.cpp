@@ -143,10 +143,23 @@ Probe readFileProbe(const QByteArray &json, const QString &path) {
 
 namespace {
 
+QString avformatName() {
+#ifdef Q_OS_MACOS
+    // Homebrew's folder isn't one that is searched by itself. The links in its
+    // lib stay when ffmpeg gets a new revision.
+    for (const char *folder : {"/opt/homebrew/lib", "/usr/local/lib", OMATRANSCRIBE_LIBAV_DIR}) {
+        const QString path = QString::fromUtf8(folder) + "/libavformat";
+        if (QFileInfo::exists(path + QString(".%1.dylib").arg(LIBAVFORMAT_VERSION_MAJOR)))
+            return path;
+    }
+#endif
+    return "avformat";
+}
+
 // The libraries ffprobe is made of. Loaded when the first file is read: they
 // bring so many others that the app would take twice as long to start.
 struct Libav {
-    QLibrary library{"avformat", LIBAVFORMAT_VERSION_MAJOR};
+    QLibrary library{avformatName(), LIBAVFORMAT_VERSION_MAJOR};
     bool isThere = true;
 
     template <typename Function> Function find(const char *name) {
