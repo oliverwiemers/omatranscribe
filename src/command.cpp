@@ -1,6 +1,8 @@
 #include "command.h"
 
+#include <QFileInfo>
 #include <QProcess>
+#include <QStandardPaths>
 #include <QTimer>
 #include <signal.h>
 
@@ -40,7 +42,10 @@ void Command::start(const QString &program, const QStringList &arguments, Finish
             return;
         m_process.clear();
         process->deleteLater();
-        finished(false, {}, process->errorString());
+        // What the system says of a missing program doesn't tell which it is.
+        const QString program = process->program();
+        finished(false, {}, QStandardPaths::findExecutable(program).isEmpty() ? tr("%1 isn't installed.").arg(QFileInfo(program).fileName())
+                                                                              : process->errorString());
     });
     connect(process, &QProcess::finished, this, [this, process, finished, onLine, readLines](int code, QProcess::ExitStatus status) {
         if (onLine)

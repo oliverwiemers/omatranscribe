@@ -171,6 +171,12 @@ bool jsonProgress = false;
 void send(const QString &event, QJsonObject fields) {
     fields.insert("event", event);
     print(stderr, QString::fromUtf8(QJsonDocument(fields).toJson(QJsonDocument::Compact)) + '\n');
+    // The program that asked is gone, so nobody waits for the rest.
+    static bool alone = false;
+    if (!alone && std::ferror(stderr)) {
+        alone = true;
+        ::raise(SIGTERM);
+    }
 }
 
 int mistake(const QString &message) {
@@ -1229,6 +1235,8 @@ QString takeCommonOptions(QStringList *arguments) {
             if (value != "json")
                 return "--progress takes json";
             jsonProgress = true;
+            // To hear of it and clear up when the program that reads this is gone.
+            ::signal(SIGPIPE, SIG_IGN);
         } else if (value.isEmpty()) {
             return "--models-dir takes a folder";
         } else {

@@ -86,7 +86,29 @@ run 0 "$app" get "$list" --all "${sound[@]}" --progress=json
 events '{"event": "video", "index": 2, "total": 2, "status": "saved"}'
 run 0 "$app" get "$list" --all "${sound[@]}" --progress json --json
 events '{"event": "video", "index": 1, "total": 2, "status": "present"}'
+# Nobody reads what it says any more, so nobody waits for the rest.
+code=0
+"$app" get "$list" --all --again "${sound[@]}" --progress json >/dev/null 2> >(exec true) || code=$?
+[[ $code == 1 ]] || fail "exit code $code when nobody was left to tell"
 rm "$work/bin/list.jsonl"
+
+# A title is a name, not a template.
+rm "$work/out/"*abc123*
+sed -i '' 's/"A video"/"100% $HOME"/' "$work/bin/info.json"
+run 0 "$app" get youtu.be/abc123 "${sound[@]}"
+has stdout '/out/100% $HOME [abc123].opus'
+rm "$work/out/"*abc123*
+sed -i '' 's/"100% $HOME"/"A video"/' "$work/bin/info.json"
+
+# yt-dlp may spell a folder as the disk does, with its umlauts in two parts. The
+# empty model is turned down, and then the sound is kept.
+mkdir -p "$work/höme" "$work/apart"
+printf '#!/bin/bash\n"%s" "$@" | iconv -f UTF-8 -t UTF-8-MAC\n' "$work/bin/yt-dlp" >"$work/apart/yt-dlp"
+chmod +x "$work/apart/yt-dlp"
+run 1 env PATH="$work/apart:$PATH" HOME="$work/höme" CFFIXED_USER_HOME="$work/höme" "$app" get youtu.be/abc123 \
+  --discard-audio --model parakeet --no-speakers --output-dir "$work/out" --models-dir "$work/models" --progress json
+events '{"event": "video", "status": "failed"}'
+[[ -f "$work/out/A video [abc123].opus" ]] || fail "the sound wasn't kept"
 
 # Ctrl+C clears up and says so.
 rm "$work/out/"*abc123*

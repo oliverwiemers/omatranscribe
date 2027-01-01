@@ -1264,12 +1264,12 @@ private slots:
             options.audio = audio;
             options.video = video;
             options.outputDirectory = "/out";
-            return Job::downloadArguments(options, "100% [x]", "/work", "/work/info.json").join(' ');
+            return Job::downloadArguments(options, "100% $HOME [x]", "/work", "/work/info.json").join(' ');
         };
         // A transcript alone still needs the sound.
         for (const QString &sound : {arguments(true, false, false), arguments(false, true, false)}) {
             QVERIFY(sound.contains("-f ba/b -S lang,acodec ") && sound.contains(" -x "));
-            QVERIFY(sound.contains("-o 100%% [x].%(ext)s"));
+            QVERIFY(sound.contains("-o 100%% %(_|$)sHOME [x].%(ext)s"));
             QVERIFY(sound.contains("home:/out") && sound.contains("temp:/work"));
         }
         QVERIFY(arguments(true, false, true).contains("-f bv+ba/b -S lang,res:1080,vcodec,acodec "));
@@ -1573,6 +1573,9 @@ private slots:
         QCOMPARE(playlist.sections.size(), 1);
         Collection single; // a link to one video lists that
         QVERIFY(single.add("{\"_type\": \"video\", \"id\": \"x\", \"title\": \"X\", \"webpage_url\": \"https://e.org/x\"}"));
+        // A file of this machine is none of a page's videos.
+        QVERIFY(!single.add("{\"_type\": \"url\", \"id\": \"y\", \"title\": \"Y\", \"url\": \"/etc/hosts\"}"));
+        QVERIFY(!single.add("{\"_type\": \"url\", \"id\": \"z\", \"title\": \"Z\", \"url\": \"file:///etc/hosts\"}"));
         QVERIFY(single.id.isEmpty() && single.videos.size() == 1);
 
         // A link that ended in a slash has it in all of these.
@@ -1852,7 +1855,7 @@ private slots:
         QSignalSpy gaveUp(&without, &CollectionReader::ended);
         without.start("https://e.org");
         QTRY_COMPARE(gaveUp.count(), 1);
-        QVERIFY2(!without.failure().isEmpty() && !without.failure().contains("no videos"), qPrintable(without.failure()));
+        QCOMPARE(without.failure(), QString("yt-dlp isn't installed."));
     }
 
     void incompleteListsAreNotKept() {

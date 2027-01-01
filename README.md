@@ -82,7 +82,7 @@ A program that runs `omatranscribe` and shows what it does in a window of its ow
 | `note` | `message`, something worth knowing |
 | `error` | `message`, what ended the run or was wrong with the command |
 
-A single link or file counts as 1 of 1. Ctrl+C or `SIGTERM` stop it cleanly, as ever.
+A single link or file counts as 1 of 1. Ctrl+C or `SIGTERM` stop it cleanly, as ever: a single one then ends with a `video` and an `error`, a list with an `error` alone. It also stops when nobody reads stderr any more.
 
 ### For agents
 

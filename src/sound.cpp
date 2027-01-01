@@ -114,7 +114,12 @@ QString Sound::launch(int *out, int *errors) {
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     // A session of its own: Ctrl+C in a terminal reaches the app alone.
-    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
+    short flags = POSIX_SPAWN_SETSID;
+#ifdef Q_OS_MACOS
+    // Or it could inherit a pipe that Qt is just making, and keep it open.
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    posix_spawnattr_setflags(&attributes, flags);
 
     QList<QByteArray> arguments{QFile::encodeName(m_ffmpeg), "-nostdin", "-v", "error", "-i", media, "-map", "0:a:0", "-ac", "1",
                                 "-ar", QByteArray::number(kSampleRate), "-f", "s16le", "-"};
@@ -272,7 +277,14 @@ double Sound::fraction(qsizetype samples) const {
         // Recordings from a browser don't know how long they are, and one that
         // was cut off still says how long it was.
         const double guessed = guessedTotal();
-        if (total < double(m_loaded) || (guessed > 0 && total > 2 * guessed))
+#ifdef Q_OS_MACOS
+        // A position in the file says too little to doubt the length: where the
+        // sound lies behind the picture, it is far along from the start.
+        const bool tooLong = false;
+#else
+        const bool tooLong = guessed > 0 && total > 2 * guessed;
+#endif
+        if (total < double(m_loaded) || tooLong)
             total = guessed;
         if (total <= 0)
             return -1;
