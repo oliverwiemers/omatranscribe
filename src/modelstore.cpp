@@ -32,6 +32,9 @@ QList<ModelFile> ModelStore::known() {
 
 ModelStore::ModelStore(const QList<ModelFile> &models, const QString &directory, QObject *parent)
     : QObject(parent), m_models(models), m_directory(directory) {
+    // Another folder, as --models-dir and this variable name it.
+    if (m_directory.isEmpty() && !qEnvironmentVariableIsEmpty("OMATRANSCRIBE_MODELS"))
+        m_directory = QDir(qEnvironmentVariable("OMATRANSCRIBE_MODELS")).absolutePath();
     if (m_directory.isEmpty())
         m_directory = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatranscribe/models";
 }
@@ -127,7 +130,13 @@ void ModelStore::download(const QStringList &keys) {
     next();
 }
 
+double ModelStore::modelProgress() const {
+    const qint64 size = model(downloading()).size;
+    return size > 0 ? double(m_arrived) / double(size) : 0;
+}
+
 void ModelStore::report(qint64 arrived) {
+    m_arrived = arrived;
     m_progress = m_total > 0 ? double(m_done + arrived) / double(m_total) : 0;
     emit progressed(m_progress);
 }

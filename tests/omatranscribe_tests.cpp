@@ -1264,12 +1264,12 @@ private slots:
             options.audio = audio;
             options.video = video;
             options.outputDirectory = "/out";
-            return Job::downloadArguments(options, "100% [x]", "/work", "/work/info.json").join(' ');
+            return Job::downloadArguments(options, "100% $HOME [x]", "/work", "/work/info.json").join(' ');
         };
         // A transcript alone still needs the sound.
         for (const QString &sound : {arguments(true, false, false), arguments(false, true, false)}) {
             QVERIFY(sound.contains("-f ba/b -S lang,acodec ") && sound.contains(" -x "));
-            QVERIFY(sound.contains("-o 100%% [x].%(ext)s"));
+            QVERIFY(sound.contains("-o 100%% %(_|$)sHOME [x].%(ext)s"));
             QVERIFY(sound.contains("home:/out") && sound.contains("temp:/work"));
         }
         QVERIFY(arguments(true, false, true).contains("-f bv+ba/b -S lang,res:1080,vcodec,acodec "));
@@ -1573,6 +1573,9 @@ private slots:
         QCOMPARE(playlist.sections.size(), 1);
         Collection single; // a link to one video lists that
         QVERIFY(single.add("{\"_type\": \"video\", \"id\": \"x\", \"title\": \"X\", \"webpage_url\": \"https://e.org/x\"}"));
+        // A file of this machine is none of a page's videos.
+        QVERIFY(!single.add("{\"_type\": \"url\", \"id\": \"y\", \"title\": \"Y\", \"url\": \"/etc/hosts\"}"));
+        QVERIFY(!single.add("{\"_type\": \"url\", \"id\": \"z\", \"title\": \"Z\", \"url\": \"file:///etc/hosts\"}"));
         QVERIFY(single.id.isEmpty() && single.videos.size() == 1);
 
         // A link that ended in a slash has it in all of these.
@@ -1852,7 +1855,7 @@ private slots:
         QSignalSpy gaveUp(&without, &CollectionReader::ended);
         without.start("https://e.org");
         QTRY_COMPARE(gaveUp.count(), 1);
-        QVERIFY2(!without.failure().isEmpty() && !without.failure().contains("no videos"), qPrintable(without.failure()));
+        QCOMPARE(without.failure(), QString("yt-dlp isn't installed."));
     }
 
     void incompleteListsAreNotKept() {
@@ -5280,6 +5283,153 @@ private slots:
         QCOMPARE(run({"remove"}), 2);
         QCOMPARE(run({"download", "nonsense"}), 2);
         QCOMPARE(run({"paint", "whisper"}), 2);
+    }
+
+    void commandLineKeepsModelsWhereItIsTold() {
+        const QTemporaryDir dir;
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_DATA_HOME", dir.filePath("data"));
+        environment.remove("OMATRANSCRIBE_MODELS");
+        const auto run = [&](const QStringList &arguments) {
+            process.setProcessEnvironment(environment);
+            process.start(OMATRANSCRIBE_BINARY, arguments);
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        // A file of the right size counts as the model.
+        QVERIFY(QDir(dir.path()).mkpath("named"));
+        QFile model(dir.filePath("named/parakeet-ultra-Q8_0.gguf"));
+        QVERIFY(model.open(QIODevice::WriteOnly) && model.resize(ModelStore(ModelStore::known(), dir.path()).model("parakeet").size));
+        model.close();
+
+        QCOMPARE(run({"models"}), 0);
+        QCOMPARE(process.readAllStandardOutput().count("missing"), 3);
+        for (const QStringList &arguments : {QStringList{"models", "--models-dir", dir.filePath("named")},
+                                             {"--models-dir=" + dir.filePath("named"), "models"}}) {
+            QCOMPARE(run(arguments), 0);
+            QCOMPARE(process.readAllStandardOutput().count("installed"), 1);
+        }
+        environment.insert("OMATRANSCRIBE_MODELS", dir.filePath("named"));
+        QCOMPARE(run({"models"}), 0);
+        QCOMPARE(process.readAllStandardOutput().count("installed"), 1);
+        // The option goes before the variable.
+        QCOMPARE(run({"models", "--models-dir", dir.filePath("other")}), 0);
+        QCOMPARE(process.readAllStandardOutput().count("missing"), 3);
+        QCOMPARE(run({"models", "remove", "parakeet"}), 0);
+        QVERIFY(!model.exists());
+        QCOMPARE(run({"models", "--models-dir"}), 2);
+    }
+
+    void commandLineReportsProgressForPrograms() {
+        Studio studio;
+        QProcess process;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PATH", studio.dir.filePath("bin") + ':' + environment.value("PATH"));
+        environment.insert("XDG_CACHE_HOME", studio.dir.filePath("cache"));
+        environment.insert("XDG_STATE_HOME", studio.dir.filePath("state"));
+        // No model is here, so nothing may get as far as needing one.
+        environment.insert("XDG_DATA_HOME", studio.dir.filePath("data"));
+        process.setProcessEnvironment(environment);
+        const auto run = [&](const QStringList &arguments) {
+            if (process.isOpen()) {
+                process.readAllStandardOutput();
+                process.readAllStandardError();
+            }
+            process.start(OMATRANSCRIBE_BINARY, arguments + QStringList{"--progress", "json"});
+            return process.waitForFinished(15000) ? process.exitCode() : -1;
+        };
+        // Every line on stderr is an event; none at all if one of them isn't.
+        QList<QJsonObject> events;
+        const auto read = [&] {
+            events.clear();
+            for (const QByteArray &line : process.readAllStandardError().split('\n')) {
+                if (line.isEmpty())
+                    continue;
+                const QJsonDocument event = QJsonDocument::fromJson(line);
+                if (!event.isObject()) {
+                    qWarning() << "not an event:" << line;
+                    events.clear();
+                    return;
+                }
+                events << event.object();
+            }
+        };
+        const auto of = [&](const char *name, const char *key) {
+            QStringList values;
+            for (const QJsonObject &event : std::as_const(events))
+                if (event.value("event").toString() == name)
+                    values << event.value(key).toVariant().toString();
+            return values;
+        };
+        const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
+
+        QCOMPARE(run(QStringList{"get", "youtu.be/abc123"} + sound), 0);
+        read();
+        QCOMPARE(QString::fromUtf8(process.readAllStandardOutput()), studio.saved(".opus") + '\n');
+        // How many of a stage there are depends on the time it takes.
+        QStringList stages = of("stage", "stage");
+        stages.removeDuplicates();
+        QCOMPARE(stages, (QStringList{"looking", "downloading"}));
+        QCOMPARE(of("stage", "index").count("1"), of("stage", "stage").size());
+        QCOMPARE(of("stage", "total").count("1"), of("stage", "stage").size());
+        QCOMPARE(of("video", "status"), QStringList{"saved"});
+        QCOMPARE(events.last().value("files").toArray(), QJsonArray{studio.saved(".opus")});
+        QVERIFY(events.last().value("error").isNull());
+        QVERIFY(events.first().value("progress").isNull() && events.first().value("id").isNull());
+
+        studio.list({"a", "b", "c"});
+        const QString link = "https://www.youtube.com/playlist?list=PL1";
+        QCOMPARE(run({"list", link}), 0);
+        read();
+        QCOMPARE(of("listing", "count").last(), QString("3"));
+        QCOMPARE(process.readAllStandardOutput().count('\n'), 3);
+
+        studio.touch("error-b", "ERROR: [youtube] b: Private video\n");
+        QCOMPARE(run(QStringList{"get", link, "--all", "--json"} + sound), 1);
+        read();
+        QVERIFY(QJsonDocument::fromJson(process.readAllStandardOutput()).isObject());
+        QCOMPARE(of("video", "status"), (QStringList{"saved", "failed", "saved"}));
+        QCOMPARE(of("video", "index"), (QStringList{"1", "2", "3"}));
+        QCOMPARE(of("video", "total"), (QStringList{"3", "3", "3"}));
+        QCOMPARE(of("video", "error").at(1), QString("Private video"));
+        QVERIFY(of("stage", "id").contains("c") && !of("stage", "id").contains(""));
+        QVERIFY(of("note", "message").contains("Saved 2, 0 were already there, 1 failed"));
+
+        // There, or done before and moved since.
+        QCOMPARE(run(QStringList{"get", link, "--items", "1,3"} + sound), 0);
+        read();
+        QCOMPARE(of("video", "status"), (QStringList{"present", "present"}));
+        QCOMPARE(of("video", "total"), (QStringList{"2", "2"}));
+        QVERIFY(QDir().rename(studio.folder(), studio.dir.filePath("moved")));
+        QCOMPARE(run(QStringList{"get", link, "--items", "3"} + sound), 0);
+        read();
+        QCOMPARE(of("video", "status"), QStringList{"done_before"});
+
+        // What ends the run, and mistakes in the command.
+        QCOMPARE(run(QStringList{"get", link, "--items", "7"} + sound), 1);
+        read();
+        QCOMPARE(of("error", "message"), QStringList{"The list has only 3 videos."});
+        QCOMPARE(run({"get"}), 2);
+        read();
+        QCOMPARE(of("error", "message"), QStringList{"get takes a link or a file"});
+        QCOMPARE(run({"speakers", "talk.md"}), 2);
+        process.start(OMATRANSCRIBE_BINARY, {"models", "--progress", "xml"});
+        QVERIFY(process.waitForFinished(15000));
+        QCOMPARE(process.exitCode(), 2);
+
+        // Ctrl+C ends it in order.
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/list.jsonl")));
+        QVERIFY(QFile::remove(studio.saved(".opus")));
+        studio.touch("hang");
+        const int calls = studio.calls();
+        process.start(OMATRANSCRIBE_BINARY, QStringList{"get", "youtu.be/abc123", "--progress=json"} + sound);
+        QTRY_COMPARE_WITH_TIMEOUT(studio.calls(), calls + 2, 10000);
+        ::kill(pid_t(process.processId()), SIGTERM);
+        QVERIFY(process.waitForFinished(5000));
+        QCOMPARE(process.exitCode(), 1);
+        read();
+        QCOMPARE(of("video", "error"), QStringList{"Stopped"});
+        QCOMPARE(of("error", "message"), QStringList{"Stopped"});
     }
 
     void themeFallsBack() {

@@ -49,6 +49,8 @@ public:
     // The one being downloaded, or nothing.
     QString downloading() const { return m_queue.value(0); }
     double progress() const { return m_progress; }
+    // Of that one alone.
+    double modelProgress() const;
 
     // Also what is there of an unfinished download.
     bool remove(const QString &key);
@@ -75,7 +77,7 @@ private:
     std::unique_ptr<QLockFile> m_lock;
     QThread *m_verifier = nullptr;
     QStringList m_queue;
-    qint64 m_done = 0, m_total = 0;
+    qint64 m_done = 0, m_total = 0, m_arrived = 0;
     double m_progress = 0;
     int m_generation = 0;
 };

@@ -1,0 +1,157 @@
+#!/bin/bash
+set -euo pipefail
+
+# The tests of bin/test need the window and Linux. This drives the binary that a
+# Mac gets, with the tests' fake yt-dlp and a recording made here, and needs no
+# network, model or GPU. With OMATRANSCRIBE_MODELS naming a folder that has the
+# parakeet model, it also transcribes the recording with it.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+models="${OMATRANSCRIBE_MODELS:-}"
+unset OMATRANSCRIBE_MODELS
+"$root/bin/build"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+# Nothing here is to read or write what whoever runs this has at home. Qt's
+# folders go by the second, everything else by the first.
+export HOME="$work/home" CFFIXED_USER_HOME="$work/home"
+mkdir -p "$HOME" "$work/bin" "$work/own" "$work/models"
+
+cmake --install "$root/build" --prefix "$work/installed" >/dev/null
+mv "$work/installed" "$work/moved"
+app="$work/moved/bin/omatranscribe"
+
+say -o "$work/said.aiff" "This is a short recording. It is here to be transcribed."
+ffmpeg -nostdin -v error -i "$work/said.aiff" "$work/own/said.m4a"
+ffmpeg -nostdin -v error -i "$work/said.aiff" "$work/bin/sound.wav"
+cp "$root/tests/fake-yt-dlp" "$work/bin/yt-dlp"
+echo '{"id": "abc123", "title": "A video", "duration": 3, "webpage_url": "https://www.youtube.com/watch?v=abc123"}' \
+  >"$work/bin/info.json"
+export PATH="$work/bin:$PATH"
+
+fail() {
+  echo "FAILED: $1" >&2
+  cat "$work/stdout" "$work/stderr" >&2 2>/dev/null || true
+  exit 1
+}
+# The first argument is the exit code to expect.
+run() {
+  local expected=$1 code=0
+  shift
+  "$@" >"$work/stdout" 2>"$work/stderr" || code=$?
+  [[ $code == "$expected" ]] || fail "exit code $code instead of $expected: $*"
+}
+has() { grep -qF -- "$2" "$work/$1" || fail "no \"$2\" in $1"; }
+# Every line on stderr is an event, and these are among them.
+events() {
+  python3 -I - "$work/stderr" "$@" <<'EOF' || fail "events"
+import json, sys
+seen = [json.loads(line) for line in open(sys.argv[1])]
+for wanted in sys.argv[2:]:
+    want = json.loads(wanted)
+    assert any(all(each.get(key) == value for key, value in want.items()) for each in seen), "missing " + wanted
+EOF
+}
+
+run 0 "$app" --version
+has stdout "omatranscribe "
+run 0 "$app"
+has stdout "--models-dir"
+run 2 "$app" get
+run 2 "$app" speakers --progress json talk.md
+events '{"event": "error"}'
+
+run 0 "$app" models --models-dir "$work/models"
+has stdout "parakeet   740 MB  missing"
+# A file of the right size is taken for the model.
+truncate -s 740363168 "$work/models/parakeet-ultra-Q8_0.gguf"
+run 0 env OMATRANSCRIBE_MODELS="$work/models" "$app" models
+has stdout "parakeet   740 MB  installed"
+
+sound=(--no-transcript --audio --output-dir "$work/out")
+run 0 "$app" get youtu.be/abc123 "${sound[@]}" --progress json
+has stdout "[abc123].opus"
+events '{"event": "stage", "index": 1, "total": 1, "stage": "looking"}' \
+  '{"event": "stage", "stage": "downloading", "id": "abc123", "title": "A video"}' \
+  '{"event": "video", "index": 1, "total": 1, "status": "saved", "error": null}'
+
+cat >"$work/bin/list.jsonl" <<'EOF'
+{"_type":"url","ie_key":"Youtube","id":"a","title":"Video a","duration":60,"webpage_url":"https://www.youtube.com/watch?v=a","playlist_id":"PL1","playlist_title":"Course","playlist_webpage_url":"https://www.youtube.com/playlist?list=PL1"}
+{"_type":"url","ie_key":"Youtube","id":"b","title":"Video b","duration":60,"webpage_url":"https://www.youtube.com/watch?v=b","playlist_id":"PL1","playlist_title":"Course","playlist_webpage_url":"https://www.youtube.com/playlist?list=PL1"}
+EOF
+list="https://www.youtube.com/playlist?list=PL1"
+run 0 "$app" list "$list" --progress json
+events '{"event": "listing", "count": 2}'
+run 0 "$app" get "$list" --all "${sound[@]}" --progress=json
+events '{"event": "video", "index": 2, "total": 2, "status": "saved"}'
+run 0 "$app" get "$list" --all "${sound[@]}" --progress json --json
+events '{"event": "video", "index": 1, "total": 2, "status": "present"}'
+# Nobody reads what it says any more, so nobody waits for the rest.
+code=0
+"$app" get "$list" --all --again "${sound[@]}" --progress json >/dev/null 2> >(exec true) || code=$?
+[[ $code == 1 ]] || fail "exit code $code when nobody was left to tell"
+rm "$work/bin/list.jsonl"
+
+# A title is a name, not a template.
+rm "$work/out/"*abc123*
+sed -i '' 's/"A video"/"100% $HOME"/' "$work/bin/info.json"
+run 0 "$app" get youtu.be/abc123 "${sound[@]}"
+has stdout '/out/100% $HOME [abc123].opus'
+rm "$work/out/"*abc123*
+sed -i '' 's/"100% $HOME"/"A video"/' "$work/bin/info.json"
+
+# yt-dlp may spell a folder as the disk does, with its umlauts in two parts. The
+# empty model is turned down, and then the sound is kept.
+mkdir -p "$work/höme" "$work/apart"
+printf '#!/bin/bash\n"%s" "$@" | iconv -f UTF-8 -t UTF-8-MAC\n' "$work/bin/yt-dlp" >"$work/apart/yt-dlp"
+chmod +x "$work/apart/yt-dlp"
+run 1 env PATH="$work/apart:$PATH" HOME="$work/höme" CFFIXED_USER_HOME="$work/höme" "$app" get youtu.be/abc123 \
+  --discard-audio --model parakeet --no-speakers --output-dir "$work/out" --models-dir "$work/models" --progress json
+events '{"event": "video", "status": "failed"}'
+[[ -f "$work/out/A video [abc123].opus" ]] || fail "the sound wasn't kept"
+
+# Ctrl+C clears up and says so.
+rm "$work/out/"*abc123*
+touch "$work/bin/hang"
+"$app" get youtu.be/abc123 "${sound[@]}" --progress json >"$work/stdout" 2>"$work/stderr" &
+pid=$!
+for _ in $(seq 100); do
+  grep -qs downloading "$work/stderr" && break
+  sleep 0.1
+done
+kill -INT $pid
+code=0
+wait $pid || code=$?
+[[ $code == 1 ]] || fail "exit code $code after Ctrl+C"
+events '{"event": "video", "status": "failed", "error": "Stopped"}' '{"event": "error", "message": "Stopped"}'
+[[ -z "$(find "$HOME/Library/Caches/omatranscribe" -name 'work-*')" ]] || fail "left a work folder behind"
+rm "$work/bin/hang"
+
+# A made-up profile, as Chrome keeps one here.
+profile="$HOME/Library/Application Support/Google/Chrome/Default"
+mkdir -p "$profile"
+sqlite3 "$profile/Cookies" "CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB, expires_utc INTEGER);
+  INSERT INTO cookies VALUES ('.youtube.com', 'LOGIN_INFO', 'v10', 0), ('.youtube.com', 'SAPISID', 'v10', 0);"
+run 0 "$app" browsers
+has stdout $'chrome\tChrome\tDefault'
+run 1 "$app" list "$list" --browser chrome
+grep -qF -- "--cookies-from-browser chrome:$profile" "$work/bin/calls" || fail "the login didn't reach yt-dlp"
+
+# What an app that was started from the Dock has. ffmpeg's libraries read the
+# folder, ffmpeg the sound, and the engine turns the empty model down.
+bare=(env -i HOME="$HOME" CFFIXED_USER_HOME="$HOME" PATH=/usr/bin:/bin)
+run 0 "${bare[@]}" "$app" list "$work/own"
+has stdout "said.m4a"
+run 1 "${bare[@]}" "$app" get "$work/own/said.m4a" --model parakeet --no-speakers --output-dir "$work/out" \
+  --models-dir "$work/models" --progress json
+events '{"event": "stage", "stage": "looking"}' '{"event": "video", "status": "failed"}'
+has stderr "Transcribing failed"
+
+if [[ -f "$models/parakeet-ultra-Q8_0.gguf" ]]; then
+  run 0 "${bare[@]}" "$app" get "$work/own/said.m4a" --model parakeet --no-speakers --format md,srt,txt \
+    --output-dir "$work/real" --models-dir "$models" --progress json
+  events '{"event": "stage", "stage": "transcribing"}' '{"event": "stage", "stage": "saving"}' \
+    '{"event": "video", "status": "saved"}'
+  grep -qi "recording" "$work/real/"*.txt || fail "the transcript lacks a word that was said"
+fi
+echo "All good."

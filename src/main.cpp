@@ -1,6 +1,10 @@
 // omatranscribe — transcribes videos and recordings on this machine, and downloads
 // those that aren't here yet.
 
+#include "cli.h"
+
+#ifdef OMATRANSCRIBE_GUI
+
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -12,7 +16,6 @@
 #include <QUrl>
 
 #include "backend.h"
-#include "cli.h"
 #include "localfiles.h"
 #include "modelstore.h"
 #include "portalfilepicker.h"
@@ -96,3 +99,10 @@ int main(int argc, char *argv[]) {
 
     return app.exec();
 }
+
+#else
+
+// Without a window there are only the commands.
+int main(int argc, char *argv[]) { return runCommandLine(argc, argv); }
+
+#endif

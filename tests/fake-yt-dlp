@@ -60,6 +60,8 @@ name="${name%".%(ext)s"}"
 for hang in "$here"/hang-*; do
   [[ "$name" == *"[${hang##*/hang-}]"* ]] && sleep 30
 done
+dollar='%(_|$)s'
+name="${name//"$dollar"/\$}"
 file="$home/${name//%%/%}.$extension"
 echo "PROGRESS 251 50 100 NA"
 cp "$here/sound.wav" "$file"

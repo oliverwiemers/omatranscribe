@@ -29,6 +29,9 @@ bool Collection::add(const QByteArray &json) {
     // A playlist can hold a video twice, which is no reason to get it twice.
     if (video.id.isEmpty() || video.url.isEmpty() || m_known.contains(video.id) || m_known.contains(video.url))
         return false;
+    // A page must not pass a file of this machine off as one of its videos.
+    if (isLocal(video.url))
+        return false;
     m_known << video.id << video.url;
 
     if (videos.isEmpty()) {

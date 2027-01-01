@@ -109,6 +109,8 @@ public:
 
 signals:
     void changed();
+    // The transcripts are about to be written.
+    void saving();
     // Once per start(), with stage() being Done, Failed or Cancelled.
     void ended();
 

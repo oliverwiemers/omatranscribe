@@ -51,6 +51,8 @@ private:
     void queue(std::vector<qint16> samples, bool last);
     QString fileProblem(bool complained);
     double guessedTotal() const;
+    // How much of the file ffmpeg has read, or 0.
+    qint64 bytesTaken() const;
     bool halted() const { return m_stopped || m_closing; }
 
     const QString m_ffmpeg, m_media;

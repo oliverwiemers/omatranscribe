@@ -298,8 +298,9 @@ QStringList Job::downloadArguments(const JobOptions &options, const QString &nam
     // and nobody could tell it from a whole one.
     arguments << "--retry-sleep" << "http:exp=1:10" << "--abort-on-unavailable-fragments";
 
-    // The title is a name here, not a template.
-    arguments << "-o" << QString(name).replace('%', "%%") + ".%(ext)s"
+    // The title is a name here, not a template. yt-dlp also puts in variables of the
+    // environment, and has no way to write a "$" but as what an unknown field gives.
+    arguments << "-o" << QString(name).replace('%', "%%").replace('$', "%(_|$)s") + ".%(ext)s"
               << "--load-info-json" << infoFile;
     return arguments;
 }
@@ -326,7 +327,7 @@ void Job::download(const QString &name) {
         },
         [this, streams](const QByteArray &line) {
             if (line.startsWith("FILE ")) {
-                m_mediaPath = QString::fromUtf8(line.mid(5));
+                m_mediaPath = QFile::decodeName(line.mid(5));
                 return;
             }
             const QList<QByteArray> fields = line.split(' ');
@@ -469,6 +470,7 @@ void Job::write() {
         m_warnings << tr("There is no speech in it, so there is no transcript.");
         return end(Done);
     }
+    emit saving();
     for (const qint64 gap : std::as_const(m_transcript.gapsMs))
         m_warnings << tr("Some words may be missing after %1.").arg(timestamp(gap));
 

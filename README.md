@@ -66,6 +66,24 @@ When the connection breaks off while a list is read, `list` and `get` go on with
 
 The command line shares the remembered channels with the window. `--reload` with `list` or `get` reads all of a channel again.
 
+### For other programs
+
+A program that runs `omatranscribe` and shows what it does in a window of its own has two more options:
+
+- `--models-dir DIR`, or the variable `OMATRANSCRIBE_MODELS`, keeps the speech models in another folder, so that it can share them.
+- `--progress json` with `get`, `list` and `models` turns stderr into one JSON object per line. stdout stays as it is.
+
+| `event` | Keys beside it |
+| --- | --- |
+| `listing` | `count`, the videos found so far |
+| `models` | `name` of the model being downloaded, and `progress` from 0 to 1 |
+| `stage` | `index`, `total`, `id`, `title`, `stage` (`looking`, `downloading`, `transcribing`, `speakers` or `saving`) and `progress`, which is `null` while unknown |
+| `video` | `index`, `total`, `id`, `title`, `status` as in `--json`, `error` and `files` |
+| `note` | `message`, something worth knowing |
+| `error` | `message`, what ended the run or was wrong with the command |
+
+A single link or file counts as 1 of 1. Ctrl+C or `SIGTERM` stop it cleanly, as ever: a single one then ends with a `video` and an `error`, a list with an `error` alone. It also stops when nobody reads stderr any more.
+
 ### For agents
 
 ```bash
@@ -163,6 +181,23 @@ cmake --install build --prefix ~/.local # into the launcher
 ```
 
 Settings are in `~/.config/omatranscribe`, the models in `~/.local/share/omatranscribe`, the lists of channels in `~/.cache/omatranscribe`, and unfinished lists in `~/.local/state/omatranscribe`. There, `history.jsonl` is what it remembers: one line for each time something was saved, with the video, the date and the files. Delete it to have that forgotten; the transcripts in your folders are read into it again.
+
+## On a Mac (command line only)
+
+There is no window on a Mac, but the command line works on Apple Silicon, on the GPU over Metal. It needs the Command Line Tools (`xcode-select --install`) and from [Homebrew](https://brew.sh):
+
+```bash
+brew install cmake qtbase pkgconf ffmpeg yt-dlp deno
+bin/build                                   # downloads transcribe.cpp and checks its hash
+cmake --install build --prefix ~/.local     # or into another app's bundle
+bin/test-mac                                # needs no network or model
+```
+
+The installed `bin` and `lib` belong together, and can be moved or copied anywhere as a pair. Qt, ffmpeg's libraries and the programs stay Homebrew's, so after `brew upgrade` moves one of them to a new major version, build it again. Homebrew's folder is searched even when `PATH` lacks it, as with anything an app starts.
+
+Models are in `~/Library/Application Support/omatranscribe`, the lists of channels in `~/Library/Caches/omatranscribe`, and what was done before in `~/Library/Preferences/State/omatranscribe`.
+
+`--browser` takes Firefox, Zen, LibreWolf, Chrome, Chromium, Brave, Edge and Vivaldi. For those made from Chromium macOS asks once whether their key may be read from the Keychain. This hasn't been tried with a real login yet.
 
 ## License
 
