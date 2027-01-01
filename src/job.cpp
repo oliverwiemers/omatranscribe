@@ -469,6 +469,7 @@ void Job::write() {
         m_warnings << tr("There is no speech in it, so there is no transcript.");
         return end(Done);
     }
+    emit saving();
     for (const qint64 gap : std::as_const(m_transcript.gapsMs))
         m_warnings << tr("Some words may be missing after %1.").arg(timestamp(gap));
 
