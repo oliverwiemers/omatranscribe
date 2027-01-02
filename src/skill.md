@@ -42,6 +42,9 @@ omatranscribe get URL --items 1-20 --discard-audio --json
 - The numbers are those that `list` shows. A channel starts with its newest video.
 - `--all` takes everything. Channels can have thousands of videos, so ask first, and
   say about how long it takes: at best 15 seconds each after the first 20.
+- `--at-once 2` transcribes two at a time, which saves time where transcribing takes
+  longer than those pauses. Leave `--faster` alone unless the person asks for it: it
+  puts their YouTube account at risk.
 - They land in a folder of their own with an `index.md` that links every transcript.
   Look there before you download anything: `~/Downloads/Omatranscribe` is the
   default place, and the person may have done the channel already.

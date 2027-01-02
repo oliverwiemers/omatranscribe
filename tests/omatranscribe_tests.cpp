@@ -2852,6 +2852,132 @@ private slots:
         QCOMPARE(studio.calls(), calls + 2);
     }
 
+    void queueDoesSeveralAtATime() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c", "d", "e", "f"};
+        studio.list(ids);
+        // Each has a model of its own.
+        FakeTranscriber transcribers[4];
+        std::vector<std::unique_ptr<Job>> owned;
+        QList<Job *> jobs;
+        for (FakeTranscriber &each : transcribers) {
+            each.wait = true;
+            owned.push_back(std::make_unique<Job>(&each, studio.models.get(), studio.tools));
+            jobs << owned.back().get();
+        }
+        Queue queue(jobs, 2);
+        QSignalSpy started(&queue, &Queue::started), ended(&queue, &Queue::ended);
+        QStringList finished;
+        connect(&queue, &Queue::finishedOne, this, [&](int place) { finished << ids[place] + ":" + queue.job()->video().id; });
+        const auto release = [&](const Job *job) { transcribers[jobs.indexOf(job)].wait = false; };
+        const auto busy = [&] {
+            QStringList busy;
+            for (const Job *each : queue.jobs())
+                busy << (each->stage() == Job::Transcribing ? ids[queue.placeOf(each)] : QString("-"));
+            return busy.join(' ');
+        };
+
+        // Two are at it, two more wait, and nobody asks for the one after.
+        queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4, 5});
+        QTRY_COMPARE_WITH_TIMEOUT(busy(), QString("a b"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(studio.calls(), 8, 10000);
+        QTest::qWait(300);
+        QCOMPARE(studio.calls(), 8);
+        QCOMPARE(started.count(), 2);
+        QCOMPARE(std::count_if(jobs.begin(), jobs.end(), [](const Job *job) { return job->stage() == Job::Waiting; }), 2);
+        for (const Job *each : jobs)
+            QCOMPARE(queue.placeOf(each) >= 0, each->stage() == Job::Transcribing);
+        QCOMPARE(queue.position(), 0);
+
+        // The second may well be done first, and the next takes its place.
+        release(queue.jobs()[1]);
+        QTRY_COMPARE_WITH_TIMEOUT(busy(), QString("a c"), 10000);
+        QCOMPARE(finished, QStringList{"b:b"});
+        QCOMPARE(queue.job()->video().id, QString("a"));
+        QCOMPARE(queue.position(), 0);
+        for (FakeTranscriber &each : transcribers)
+            each.wait = false;
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 6);
+        QCOMPARE(studio.calls(), 12);
+        finished.sort();
+        QCOMPARE(finished, (QStringList{"a:a", "b:b", "c:c", "d:d", "e:e", "f:f"}));
+        QCOMPARE(read(queue.indexPath()).count("\n- "), 6);
+        QCOMPARE(leftovers(), QStringList());
+
+        // All of them end when it is told to.
+        QVERIFY(QDir(studio.folder()).removeRecursively());
+        for (FakeTranscriber &each : transcribers)
+            each.wait = true;
+        queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4, 5});
+        QTRY_COMPARE_WITH_TIMEOUT(busy(), QString("a b"), 10000);
+        queue.cancel();
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 3000);
+        QCOMPARE(queue.state(), Queue::Cancelled);
+        for (const Job *each : jobs)
+            QVERIFY(!each->running());
+        QCOMPARE(leftovers(), QStringList());
+    }
+
+    void severalKeepToWhatOneDoes() {
+        Studio studio;
+        const QStringList ids{"a", "b", "c", "d", "e"};
+        studio.list(ids);
+        FakeTranscriber transcribers[4];
+        std::vector<std::unique_ptr<Job>> owned;
+        QList<Job *> jobs;
+        for (FakeTranscriber &each : transcribers) {
+            owned.push_back(std::make_unique<Job>(&each, studio.models.get(), studio.tools));
+            jobs << owned.back().get();
+        }
+        Queue queue(jobs, 2);
+        QSignalSpy ended(&queue, &Queue::ended);
+        const auto again = [&] { return QDir(studio.folder()).removeRecursively(); };
+
+        // A network that is gone is waited for, and nothing is asked meanwhile
+        // but for the one that failed. What is loaded needs none.
+        studio.touch("error-c", "ERROR: [youtube] c: Failed to establish a new connection: [Errno 111] Connection refused\n");
+        queue.setPatience(200, 600000);
+        queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4});
+        QTRY_VERIFY_WITH_TIMEOUT(queue.isOffline() && queue.saved() >= 2, 10000);
+        const int calls = studio.calls();
+        QTest::qWait(1000);
+        QVERIFY(studio.calls() > calls && studio.calls() <= calls + 6);
+        QCOMPARE(queue.failed(), 0);
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-c")));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
+        QCOMPARE(queue.state(), Queue::Done);
+        QCOMPARE(queue.saved(), 5);
+        QVERIFY(!queue.isOffline());
+
+        // A site that turns one away is asked for no more.
+        QVERIFY(again());
+        studio.touch("error-b", "ERROR: [youtube] b: Sign in to confirm you're not a bot\n");
+        for (FakeTranscriber &each : transcribers)
+            each.wait = true;
+        const int before = studio.calls();
+        queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
+        QCOMPARE(queue.state(), Queue::Failed);
+        QVERIFY(queue.failure().contains("not a bot"));
+        QVERIFY(studio.calls() <= before + 3); // two for a, one for b
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
+        for (FakeTranscriber &each : transcribers)
+            each.wait = false;
+
+        // They share one pace.
+        QVERIFY(QDir(studio.folder()).removeRecursively() || !QDir(studio.folder()).exists());
+        queue.setPace({0, 400}, {0, 0});
+        QElapsedTimer clock;
+        clock.start();
+        queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4});
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 3, 10000);
+        QCOMPARE(queue.saved(), 5);
+        QVERIFY(clock.elapsed() >= 4 * 400);
+        QCOMPARE(leftovers(), QStringList());
+    }
+
     void queueTakesFiles() {
         Studio studio;
         const auto job = studio.job();
@@ -4739,7 +4865,8 @@ private slots:
         QCOMPARE(listing.value("videos").toArray().size(), 2);
         QCOMPARE(listing.value("videos").toArray()[0].toObject().value("number").toInt(), 2);
         for (const QStringList &wrong : {QStringList{"list"}, {"list", "nonsense"}, {"list", link, "--items", "0"}, {"get", link, "--items", "3-1"},
-                                         {"get", link, link, "--all"}, {"get", link, "--items", "a"}})
+                                         {"get", link, link, "--all"}, {"get", link, "--items", "a"}, {"get", link, "--all", "--at-once", "5"},
+                                         {"get", link, "--all", "--at-once", "two"}, {"get", link, "--all", "--faster"}})
             QCOMPARE(run(wrong), 2);
 
         const QStringList sound{"--no-transcript", "--audio", "--output-dir", studio.out};
@@ -4764,6 +4891,12 @@ private slots:
         QCOMPARE(videos[1].toObject().value("status").toString(), QString("failed"));
         QCOMPARE(videos[1].toObject().value("error").toString(), QString("Private video"));
         QCOMPARE(videos[1].toObject().value("title").toString(), QString("Video b"));
+
+        // Two at a time come to the same.
+        QVERIFY(QDir(studio.folder()).removeRecursively());
+        QCOMPARE(run(QStringList{"get", link, "--items", "1,3", "--again", "--at-once", "2"} + sound), 0);
+        QCOMPARE(process.readAllStandardOutput().count(".opus\n"), 2);
+        QVERIFY(studio.has("a", ".opus") && studio.has("c", ".opus"));
 
         // What was done before is left out, wherever it is now, unless it is
         // asked for again or in another format.
