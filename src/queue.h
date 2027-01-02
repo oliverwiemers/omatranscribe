@@ -7,20 +7,28 @@
 #include "job.h"
 #include "savedfiles.h"
 
-// Several videos, one after the other: skips what is already there, carries on
-// past one that fails, and leaves an index.md. Run again, it goes on where it
-// stopped, because what is there is skipped.
+// Several videos, one after the other or a few at a time: skips what is already
+// there, carries on past one that fails, and leaves an index.md. Run again, it
+// goes on where it stopped, because what is there is skipped.
 class Queue : public QObject {
     Q_OBJECT
 
 public:
     enum State { Idle, Working, Pausing, Done, Failed, Cancelled };
 
-    // The jobs do the work. With a second one, the next video is loaded while
-    // the one before it is transcribed.
-    explicit Queue(Job *job, Job *second = nullptr, QObject *parent = nullptr);
-    // The one at the current video, and at the end the one that had the last.
-    Job *job() const { return m_job; }
+    // The jobs do the work. So many of them are at a video whose turn it is, and
+    // the others load those after them, because transcribing waits for nobody
+    // then.
+    explicit Queue(const QList<Job *> &jobs, int atOnce = 1, QObject *parent = nullptr);
+    explicit Queue(Job *job, Job *second = nullptr, QObject *parent = nullptr)
+        : Queue(second ? QList<Job *>{job, second} : QList<Job *>{job}, 1, parent) {}
+    // The one at the current video, the first of several, and at the end the one
+    // that had the last.
+    Job *job() const { return m_current.job; }
+    // All whose turn it is, in the order of their videos.
+    QList<Job *> jobs() const;
+    // The place of the video a job has its turn at, or -1.
+    int placeOf(const Job *job) const;
 
     // The videos at these places in the collection. They go into a folder of
     // their own inside the options' one if the collection has an id. That is
@@ -41,8 +49,8 @@ public:
     QString indexPath() const { return m_indexPath; }
 
     int count() const { return int(m_places.size()); }
-    int position() const { return m_position; } // of the current one, from 0
-    int place() const { return m_places.value(m_position, -1); }
+    int position() const { return m_current.position; } // of the current one, from 0
+    int place() const { return m_places.value(m_current.position, -1); }
     int saved() const { return m_saved; }
     int skipped() const { return m_skipped; }
     int failed() const { return m_failed; }
@@ -58,6 +66,10 @@ public:
         int free;
         int spacingMs; // between the starts of two after that
     };
+    static constexpr Pace kAnyonesPace{20, 15000}, kAccountsPace{0, 10000};
+    // For whoever takes the risk: 720 an hour, where yt-dlp's wiki says that
+    // about 2,000 are allowed and asks for 5 to 10 seconds.
+    static constexpr Pace kFasterPace{0, 5000};
     void setPace(const Pace &anyone, const Pace &account) {
         m_anyonesPace = anyone;
         m_accountsPace = account;
@@ -79,20 +91,40 @@ signals:
     void ended();
 
 private:
+    // A job, and the position of the video it is at.
+    struct Turn {
+        Job *job = nullptr;
+        int position = 0;
+        // It asked the site for it after the network was gone.
+        bool triesAgain = false;
+    };
+
+    // Gives the videos their turns, as long as there are any to give.
     void next();
     // How long until the site may be asked for another video.
     qint64 pauseMs() const;
+    // Says that the site is asked for another video now.
+    void ask();
     void lookAhead();
-    void jobEnded();
+    // How many jobs are at the site, or about to be.
+    int loading() const;
+    Job *idle() const;
+    void jobEnded(Job *job);
+    // Waits for the network, or for the site, unless others are at work.
+    void pause(int ms);
     // Ends like that once neither job is at anything anymore.
     void stop(State as);
     void stopped();
     void end(State state);
     void writeIndex();
 
-    Job *m_job;
-    Job *m_second;
-    int m_ahead = -1; // the position the second one is at, or -1
+    const QList<Job *> m_jobs;
+    const int m_atOnce;
+    // Those whose turn it is, and those that load what comes after them.
+    QList<Turn> m_turns, m_ahead;
+    Turn m_current;
+    int m_next = 0;      // the position that has its turn next
+    QList<int> m_again;  // those before it that the network was gone for
     State m_stopsAs = Idle; // while it is stopping
     JobOptions m_options;
     Collection m_collection;
@@ -100,11 +132,12 @@ private:
     std::shared_ptr<const SavedFiles> m_there;
     QString m_folder, m_indexPath, m_failure;
     State m_state = Idle;
-    int m_position = 0, m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
-    Pace m_anyonesPace{20, 15000}, m_accountsPace{0, 10000};
+    int m_lookedUp = 0, m_saved = 0, m_skipped = 0, m_failed = 0, m_failedInARow = 0;
+    Pace m_anyonesPace = kAnyonesPace, m_accountsPace = kAccountsPace;
     int m_offlinePauseMs = 30000, m_offlineMostMs = 600000;
     QElapsedTimer m_sinceStart, m_sinceEnd;
     QElapsedTimer m_offline; // since a video first failed for that, and none since got an answer
+    QElapsedTimer m_sinceTry; // since one last did
     // What each takes compared to the others; 0 for one that is there.
     QList<double> m_weights;
     double m_leftWeight = 0, m_doneWeight = 0, m_doneMs = 0;

@@ -18,9 +18,11 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 #include "collection.h"
 #include "history.h"
@@ -75,6 +77,13 @@ Options for get:
   --compatible          H.264 and AAC in MP4 (or M4A), which play everywhere,
                         rather than the smallest files
 
+  --at-once N           Transcribe up to 4 of a list at a time, and load five more
+                        in the meantime (default: 1, and one more). Each takes a
+                        speech model of its own into memory. On a Mac with an M4,
+                        two take a fifth less time with Parakeet and hardly less
+                        with Whisper, and more than two are no better
+  --faster              With --browser, start a video every 5 seconds; see below
+
 Without --json, get prints the path of each file it saved, the transcripts
 first. Progress and errors go to stderr.
 
@@ -117,6 +126,8 @@ https://www.youtube.com/playlist?list=WL, which is "Watch later". browsers
 shows the names to use. The login is read from the browser each time and not
 kept, and other sites never get it. YouTube can suspend an account that
 downloads a lot, so with one a list starts a video every 10 seconds at most.
+--faster makes that 5, which is more than YouTube may like: the account is yours
+to risk.
 
 Naming speakers, in every file given:
   omatranscribe speakers talk.md
@@ -255,7 +266,7 @@ public:
     }
 
     // The events below are only for --progress json.
-    void listing(qsizetype count) { progress("listing", "listing", {{"count", double(count)}}); }
+    void listing(qsizetype count) { progress("listing", {}, "listing", {{"count", double(count)}}); }
     void model(const ModelStore &models) {
         const QString key = models.downloading();
         const double done = models.modelProgress();
@@ -264,10 +275,10 @@ public:
         if (done >= 1)
             event("models", fields);
         else
-            progress("models " + key, "models", fields);
+            progress("models", key, "models", fields);
     }
     void stage(int index, int total, const QString &id, const QString &title, const QString &name, double done) {
-        progress(QString("%1 %2").arg(name).arg(index), "stage",
+        progress("video " + QString::number(index), name, "stage",
                  {{"index", index}, {"total", total}, {"id", orNull(id)}, {"title", orNull(title)}, {"stage", name}, {"progress", share(done)}});
     }
     // result is as get --json has it.
@@ -285,55 +296,60 @@ public:
     // Sends what was held back.
     void flush() {
         m_timer.stop();
-        if (m_held.isEmpty())
-            return;
-        m_sent = std::exchange(m_held, {});
-        send(m_heldEvent, m_sent);
-        m_since.start();
+        for (Told &told : m_told) {
+            if (told.held.isEmpty())
+                continue;
+            told.sent = std::exchange(told.held, {});
+            send(told.event, told.sent);
+            told.since.start();
+        }
     }
 
 private:
+    // How far something is, as last told.
+    struct Told {
+        QString part, event;
+        QJsonObject sent, held;
+        QElapsedTimer since;
+    };
+
     // Something that happened, which makes how far it was before old news.
     void event(const QString &name, const QJsonObject &fields) {
         if (!jsonProgress)
             return;
         m_timer.stop();
-        m_held = {};
-        m_which.clear();
+        m_told.clear();
         send(name, fields);
     }
-    // How far something is. Of one and the same thing there are about five a
-    // second at most, and the latest waits for its turn.
-    void progress(const QString &which, const QString &name, const QJsonObject &fields) {
+    // How far something is, and at which part of it. Of one and the same there
+    // are about five a second at most, and the latest waits for its turn.
+    void progress(const QString &of, const QString &part, const QString &event, const QJsonObject &fields) {
         if (!jsonProgress)
             return;
         m_waiting.clear();
         constexpr int between = 200;
+        Told &told = m_told[of];
+        const bool same = told.part == part && !told.sent.isEmpty();
+        told.held = {};
         // Nothing new isn't news, and takes back what was held.
-        if (which == m_which && fields == m_sent) {
-            m_timer.stop();
-            m_held = {};
+        if (same && told.sent == fields)
             return;
-        }
-        if (which == m_which && m_since.elapsed() < between) {
-            m_heldEvent = name;
-            m_held = fields;
+        if (same && told.since.elapsed() < between) {
+            told.event = event;
+            told.held = fields;
             if (!m_timer.isActive())
-                m_timer.start(between - int(m_since.elapsed()));
+                m_timer.start(between - int(told.since.elapsed()));
             return;
         }
-        m_which = which;
-        m_timer.stop();
-        m_held = {};
-        send(name, fields);
-        m_sent = fields;
-        m_since.start();
+        told.part = part;
+        send(event, fields);
+        told.sent = fields;
+        told.since.start();
     }
 
     const bool m_terminal = ::isatty(STDERR_FILENO);
-    QString m_shown, m_which, m_waiting, m_heldEvent;
-    QJsonObject m_held, m_sent;
-    QElapsedTimer m_since;
+    QString m_shown, m_waiting;
+    QHash<QString, Told> m_told; // by what it is about
     QTimer m_timer;
 };
 
@@ -512,7 +528,12 @@ QString readLogin(const QCommandLineParser &parser, Login *login) {
 }
 
 int runJob(const JobOptions &options, bool json);
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool anew, bool json);
+// How a list is done, other than what is made of each of its videos.
+struct ListOptions {
+    bool again = false, anew = false, faster = false;
+    int atOnce = 1;
+};
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, const ListOptions &how, bool json);
 
 int get(const QStringList &arguments) {
     QCommandLineParser parser;
@@ -533,7 +554,9 @@ int get(const QStringList &arguments) {
                        {"model", "", "name", "whisper"},
                        {"language", "", "code"},
                        {"max-resolution", "", "lines", "1080"},
-                       {"compatible", ""}});
+                       {"compatible", ""},
+                       {"at-once", "", "number", "1"},
+                       {"faster", ""}});
     if (!parser.parse(QStringList{"get"} + arguments))
         return mistake(parser.errorText());
     // Files by their full path. What is neither a link nor a file fails later,
@@ -550,6 +573,12 @@ int get(const QStringList &arguments) {
         return mistake("--again goes with --items or --all; a single one is done again anyway");
     if (parser.isSet("reload") && !many)
         return mistake("--reload goes with --items or --all");
+    if (parser.isSet("faster") && !parser.isSet("browser"))
+        return mistake("--faster goes with --browser; YouTube blocks who asks faster without a login");
+    ListOptions how{parser.isSet("again"), parser.isSet("reload"), parser.isSet("faster")};
+    how.atOnce = parser.value("at-once").toInt();
+    if (how.atOnce < 1 || how.atOnce > 4)
+        return mistake("--at-once takes a number from 1 to 4");
     Items items;
     if (many && !items.read(parser.isSet("items") ? parser.value("items") : "1-"))
         return mistake("--items takes numbers like 1-10,15");
@@ -589,7 +618,7 @@ int get(const QStringList &arguments) {
     if (const QString problem = readLogin(parser, &options.login); !problem.isEmpty())
         return mistake(problem);
     if (many || links.size() > 1)
-        return runQueue(options, links, items, parser.isSet("again"), parser.isSet("reload"), parser.isSet("json"));
+        return runQueue(options, links, items, how, parser.isSet("json"));
     return runJob(options, parser.isSet("json"));
 }
 
@@ -649,13 +678,22 @@ History historyWith(const QString &outputDirectory) {
     return history;
 }
 
-int runQueue(const JobOptions &options, const QStringList &links, const Items &items, bool again, bool anew, bool json) {
+int runQueue(const JobOptions &options, const QStringList &links, const Items &items, const ListOptions &how, bool json) {
     // Only one list leaves out what was done before. The others just add to it.
-    History history = links.size() == 1 && !again ? historyWith(options.outputDirectory) : History();
+    History history = links.size() == 1 && !how.again ? historyWith(options.outputDirectory) : History();
     EngineTranscriber transcriber;
     ModelStore models;
-    Job first(&transcriber, &models, {}), second(&transcriber, &models, {});
-    Queue queue(&first, &second);
+    // What is loaded ahead fills the gaps that short videos and the pauses for
+    // the site make, where several are transcribed at a time.
+    std::vector<std::unique_ptr<Job>> owned;
+    QList<Job *> jobs;
+    for (int i = 0; i < how.atOnce + (how.atOnce > 1 ? 5 : 1); ++i) {
+        owned.push_back(std::make_unique<Job>(&transcriber, &models, Job::Tools{}));
+        jobs << owned.back().get();
+    }
+    Queue queue(jobs, how.atOnce);
+    if (how.faster)
+        queue.setPace(Queue::kAnyonesPace, Queue::kFasterPace);
     CollectionReader reader("yt-dlp");
     ProgressLine line;
     QJsonArray results;
@@ -721,7 +759,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             const ListedVideo &video = collection.videos[place];
             if (links.size() == 1 && !items.contains(place + 1))
                 continue;
-            const History::Entry *entryBefore = links.size() == 1 && !again ? history.find(video) : nullptr;
+            const History::Entry *entryBefore = links.size() == 1 && !how.again ? history.find(video) : nullptr;
             if (entryBefore && entryBefore->covers(options, video) && files.missing(options, video).wantsAnything()) {
                 const QMap<Kind, QString> there = entryBefore->present();
                 QStringList transcripts;
@@ -773,29 +811,36 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
             line.note(listProblem(reader) + QString("\nGoing on with the %1 videos that were found").arg(collection.videos.size()));
         begin();
     });
-    const auto show = [&] {
-        if (!queue.running())
+    // One whose turn it isn't yet is nobody's business. Of several there is room
+    // for the first in a terminal, while the events tell of all.
+    const auto showOne = [&](const Job *job) {
+        const int place = queue.placeOf(job);
+        if (place < 0 || !job->running())
             return;
-        const Job &job = *queue.job();
-        const QString title = job.video().title.isEmpty() ? collection.videos.value(queue.place()).title : job.video().title;
-        const QString at = QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count());
+        const ListedVideo &listed = collection.videos[place];
+        // Until it was looked up, the list knows which it is.
+        const QString id = job->video().id.isEmpty() ? listed.id : job->video().id;
+        const QString title = job->video().title.isEmpty() ? listed.title : job->video().title;
+        if (job == queue.job())
+            line.show(QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count()) + (title.isEmpty() ? "" : title + ": ")
+                          + stageText(*job), job->progress());
+        if (const QString name = stageName(*job); !name.isEmpty())
+            line.stage(numbers.value(place), int(numbers.size()), id, title, name, job->progress());
+    };
+    const auto show = [&] {
         if (queue.state() == Queue::Pausing) {
             const QString why = queue.isOffline() ? "No connection, trying again soon" : "Waiting a moment, so the site doesn't block";
-            line.show(at + why);
+            line.show(QString("[%1/%2] ").arg(queue.position() + 1).arg(queue.count()) + why);
             line.waiting(why);
-        } else if (job.running()) {
-            line.show(at + (title.isEmpty() ? "" : title + ": ") + stageText(job), job.progress());
-            // Until it was looked up, the list knows which it is.
-            const QString id = job.video().id.isEmpty() ? collection.videos.value(queue.place()).id : job.video().id;
-            if (const QString name = stageName(job); !name.isEmpty())
-                line.stage(numbers.value(queue.place()), int(numbers.size()), id, title, name, job.progress());
+        } else if (queue.running()) {
+            for (const Job *each : queue.jobs())
+                showOne(each);
         }
     };
-    for (const Job *each : {&first, &second}) {
-        QObject::connect(each, &Job::changed, &queue, show);
-        QObject::connect(each, &Job::saving, &queue, [&] {
-            const Job &job = *queue.job();
-            line.stage(numbers.value(queue.place()), int(numbers.size()), job.video().id, job.video().title, "saving", -1);
+    for (const Job *each : jobs) {
+        QObject::connect(each, &Job::changed, &queue, [&, each] { showOne(each); });
+        QObject::connect(each, &Job::saving, &queue, [&, each] {
+            line.stage(numbers.value(queue.placeOf(each)), int(numbers.size()), each->video().id, each->video().title, "saving", -1);
         });
     }
     QObject::connect(&models, &ModelStore::progressed, &queue, [&] { line.model(models); });
@@ -835,7 +880,7 @@ int runQueue(const JobOptions &options, const QStringList &links, const Items &i
     QMetaObject::invokeMethod(&queue, [&] {
         if (links.size() == 1) {
             const QString url = sourceIn(links.constFirst());
-            return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : startList(&reader, url, options.login, items.most(), anew);
+            return url.isEmpty() ? finish("That isn't a link, a file or a folder.") : startList(&reader, url, options.login, items.most(), how.anew);
         }
         QSet<QString> known;
         collection.sections << QString();
