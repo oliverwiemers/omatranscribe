@@ -224,6 +224,18 @@ Laut yt-dlp-Wiki liegt das Limit bei etwa 300 Videos pro Stunde ohne Konto und e
 
 11. **Mac, nur Kommandozeile:** erledigt am 1.1.2027. Auf Apple Silicon läuft die Kommandozeile mit Metal, ohne Fenster, auch als Hilfsprogramm einer anderen App.
 
+12. **Mehrere auf einmal, nur Kommandozeile:** erledigt am 2.1.2027. `--at-once` transkribiert mehrere Videos einer Liste gleichzeitig und lädt fünf weitere voraus, `--faster` halbiert mit Anmeldung die Pause zwischen zwei Videos.
+
+### Etappe 12 im Einzelnen
+
+Gemessen auf einem Mac mini M4 mit 16 GB.
+
+- **Gewinn:** Sechs Aufnahmen mit zusammen 33 Minuten brauchen mit Parakeet und Sprechern 30 statt 38 s, mit Whisper 111 statt 118 s. Drei auf einmal sind nicht schneller als zwei. Jedes lädt sein eigenes Modell, denn transcribe.cpp rechnet je Modell nur eine Sache zur Zeit.
+- **Pausen zählen mehr:** Bei kurzen Videos wartet die Liste vor allem auf die nächste erlaubte Anfrage. Gerechnet für einen Kanal mit 3.000 Videos von sechs bis sieben Minuten, mit Anmeldung: 9 Stunden wie bisher, 8 mit zwei gleichzeitig, 5 dazu mit `--faster`. Ohne Anmeldung sind es 13 Stunden, egal wie viele gleichzeitig.
+- **Warum 5 Sekunden:** Das Wiki von yt-dlp nennt rund 2.000 Videos je Stunde als Grenze für ein Konto und rät zu 5 bis 10 Sekunden Pause. Ohne Anmeldung sind es etwa 300 je Stunde, deshalb gibt es `--faster` nur mit einer. Der Standard bleibt bei 10 Sekunden.
+- **Unverändert:** Die Seite sieht nie mehr Anfragen als erlaubt, denn alle teilen sich eine Pause. Sperrt sie, hört alles auf. Fehlt das Netz, warten alle. Was kein Transkript mehr braucht, kostet keine Anfrage.
+- **Das Fenster** macht weiterhin eines nach dem anderen.
+
 ### Etappe 11 im Einzelnen
 
 Gemessen auf einem Mac mini M4.

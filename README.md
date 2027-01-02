@@ -62,6 +62,8 @@ None of these need a display. `get` prints the path of each file it saved, or on
 
 A playlist or channel needs `--items` or `--all`, so nobody fetches five thousand videos by accident. With `--json` each of its videos has a `status`: `saved`, `present` when it was already there, `done_before` when it was done and its files are elsewhere or gone by now, `failed`, or `unavailable` for live streams and, without a login, members' videos. After the first 20 a new video starts every 15 seconds at most, because YouTube blocks who asks faster, and the run ends by itself when it is blocked. When the network goes away after the first video was saved, the run waits up to ten minutes for it. `--again` takes those done before as well.
 
+`--at-once 2` transcribes two of a list at a time, each with a speech model of its own in memory, and loads up to five more in the meantime. On a Mac mini M4 six recordings took 30 s instead of 38 with Parakeet, and 111 s instead of 118 with Whisper; three at a time were no faster than two. From a site the pause between two videos is often what takes the time, and that stays as it is. The window does one at a time.
+
 When the connection breaks off while a list is read, `list` and `get` go on with the videos that were found, but say so on stderr, end with 1, and with `--json` have `"ok": false` and `"incomplete": true`. The same command again gets the rest.
 
 The command line shares the remembered channels with the window. `--reload` with `list` or `get` reads all of a channel again.
@@ -82,7 +84,7 @@ A program that runs `omatranscribe` and shows what it does in a window of its ow
 | `note` | `message`, something worth knowing |
 | `error` | `message`, what ended the run or was wrong with the command |
 
-A single link or file counts as 1 of 1. Ctrl+C or `SIGTERM` stop it cleanly, as ever: a single one then ends with a `video` and an `error`, a list with an `error` alone. It also stops when nobody reads stderr any more.
+A single link or file counts as 1 of 1. With `--at-once` the `stage` events of several videos take turns, so go by `index`; each still gets one `video` event. A `note` about a video comes right before it. Ctrl+C or `SIGTERM` stop it cleanly, as ever: a single one then ends with a `video` and an `error`, a list with an `error` alone. It also stops when nobody reads stderr any more.
 
 ### For agents
 
@@ -120,7 +122,7 @@ The dropdown beside the link lists the browser profiles that are signed in to Yo
 
 - Browsers are looked at only when you open that list or use `--browser`. The app itself reads just the names of the cookies. What is in them goes from the browser to yt-dlp each time, isn't kept, and is sent to YouTube alone.
 - Choosing a browser asks YouTube whether the login still holds. When it doesn't, the app says so instead of quietly going on without it.
-- The choice isn't remembered. YouTube can suspend an account that downloads a lot, so a list starts a video every 10 seconds at most with one, from the first on.
+- The choice isn't remembered. YouTube can suspend an account that downloads a lot, so a list starts a video every 10 seconds at most with one, from the first on. On the command line `--faster` makes that 5, at the risk of your account.
 - Chromium and its relatives lock their cookies with a key from the keyring. yt-dlp needs `python-secretstorage` to get at it.
 
 ## Speech models
