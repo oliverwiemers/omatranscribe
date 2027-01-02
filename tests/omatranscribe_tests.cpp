@@ -2935,36 +2935,40 @@ private slots:
         QSignalSpy ended(&queue, &Queue::ended);
         const auto again = [&] { return QDir(studio.folder()).removeRecursively(); };
 
-        // A network that is gone is waited for, and nothing is asked meanwhile
-        // but for the one that failed. What is loaded needs none.
+        // One that the network failed is tried again no sooner than it was told.
+        // The others are looked up once, in the meantime or afterwards.
+        const auto asked = [&](const QString &id) { return read(studio.dir.filePath("bin/calls")).count("v=" + id.toUtf8() + '\n'); };
         studio.touch("error-c", "ERROR: [youtube] c: Failed to establish a new connection: [Errno 111] Connection refused\n");
         queue.setPatience(200, 600000);
         queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4});
         QTRY_VERIFY_WITH_TIMEOUT(queue.isOffline() && queue.saved() >= 2, 10000);
-        const int calls = studio.calls();
-        QTest::qWait(1000);
-        QVERIFY(studio.calls() > calls && studio.calls() <= calls + 6);
+        QElapsedTimer waited;
+        waited.start();
+        const qsizetype tries = asked("c");
+        QTRY_VERIFY_WITH_TIMEOUT(asked("c") >= tries + 3, 10000);
+        QVERIFY(waited.elapsed() >= 2 * 200);
+        // Not while it is being read.
+        QTRY_COMPARE_WITH_TIMEOUT(queue.state(), Queue::Pausing, 10000);
         QCOMPARE(queue.failed(), 0);
         QVERIFY(QFile::remove(studio.dir.filePath("bin/error-c")));
         QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 10000);
         QCOMPARE(queue.state(), Queue::Done);
         QCOMPARE(queue.saved(), 5);
+        for (const char *each : {"a", "b", "d", "e"})
+            QCOMPARE(asked(each), 1);
         QVERIFY(!queue.isOffline());
 
         // A site that turns one away is asked for no more.
         QVERIFY(again());
         studio.touch("error-b", "ERROR: [youtube] b: Sign in to confirm you're not a bot\n");
-        for (FakeTranscriber &each : transcribers)
-            each.wait = true;
+        studio.touch("hang-a");
         const int before = studio.calls();
         queue.start(studio.options(), course(ids), {0, 1, 2, 3, 4});
         QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 2, 10000);
         QCOMPARE(queue.state(), Queue::Failed);
         QVERIFY(queue.failure().contains("not a bot"));
         QVERIFY(studio.calls() <= before + 3); // two for a, one for b
-        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")));
-        for (FakeTranscriber &each : transcribers)
-            each.wait = false;
+        QVERIFY(QFile::remove(studio.dir.filePath("bin/error-b")) && QFile::remove(studio.dir.filePath("bin/hang-a")));
 
         // They share one pace.
         QVERIFY(QDir(studio.folder()).removeRecursively() || !QDir(studio.folder()).exists());
